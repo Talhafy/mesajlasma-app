@@ -18,6 +18,8 @@
 import type { SetStateAction, Dispatch } from 'react';
 import type { User, Conversation, Message } from '../../../types/chat';
 import Button from '../../UI/Button';
+import { TimerIcon } from './DisappearingSettings';
+import { durationLabel } from '../../../hooks/useExpiryClock';
 
 interface ChatHeaderProps {
   isSelectMode: boolean;
@@ -108,6 +110,9 @@ export default function ChatHeader({
               </div>
             )}
           </button>
+          {Boolean(activeConversation?.disappearingDurationSeconds) && <button className="expiry-indicator" type="button"
+            disabled={isReadOnlyHistory} onClick={handleDisappearingMode} aria-label={`Süreli mesajlar, ${durationLabel(activeConversation?.disappearingDurationSeconds)}`}>
+            <TimerIcon />{durationLabel(activeConversation?.disappearingDurationSeconds)}</button>}
         </div>
       )}
       
@@ -160,7 +165,7 @@ export default function ChatHeader({
                   <button className="msg-dropdown-btn" onClick={() => { onToggleConversationMute(activeConversation.id); setIsChatMenuOpen(false); }}>{activeConversation.isMuted ? '🔔 Sesi aç' : '🔕 Sessize al'}</button>
                   <button className="msg-dropdown-btn" onClick={() => { onToggleConversationPin(activeConversation.id); setIsChatMenuOpen(false); }}>{activeConversation.isPinned ? '📌 Sabitlemeyi kaldır' : '📌 Sohbeti sabitle'}</button>
                   <button className="msg-dropdown-btn" onClick={() => { onToggleConversationArchive(activeConversation.id); setIsChatMenuOpen(false); }}>{activeConversation.isArchived ? '🗄️ Arşivden çıkar' : '🗄️ Arşivle'}</button>
-                  <button className="msg-dropdown-btn" onClick={handleDisappearingMode}>⏳ Kaybolan mesaj modu</button>
+                  <button className="msg-dropdown-btn" onClick={handleDisappearingMode}><TimerIcon /> Süreli mesajlar</button>
                   <button className="msg-dropdown-btn danger-text" onClick={() => {
                     setIsChatMenuOpen(false);
                     onClearPersonalHistory(activeConversation.id);

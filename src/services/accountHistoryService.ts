@@ -275,7 +275,7 @@ const repairSelect = {
 
 const repairWhere = (userId: string, deviceId: string) => ({
   senderId: userId, senderDeviceId: deviceId, ciphertext: { not: null }, isDeletedForEveryone: false,
-  deletions: { none: { userId } }, OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }],
+  deletions: { none: { userId } }, expiresAt: null,
   conversation: { participants: { some: { userId } } }
 });
 
@@ -352,7 +352,7 @@ export const storeAccountHistory = async (userId: string, entries: EncryptedEntr
       ciphertext: { not: null },
       isDeletedForEveryone: false,
       deletions: { none: { userId } },
-      OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }],
+      expiresAt: null,
       conversation: { participants: { some: { userId } } }
     },
     select: {

@@ -130,12 +130,12 @@ export const uploadPrivateFile = async (
  * SÜRELİ İMZALI ERİŞİM URL'Sİ ÜRETİCİ (Presigned Get URL)
  * İstemcinin private olan dosyayı güvenle görüntüleyebilmesi için 15 dakikalık geçici erişim adresi döner.
  */
-export const createSignedFileUrl = async (fileKey: string) => {
+export const createSignedFileUrl = async (fileKey: string, expiresIn = signedUrlTtlSeconds) => {
   try {
     return await getSignedUrl(
       s3,
       new GetObjectCommand({ Bucket: bucketName, Key: fileKey }),
-      { expiresIn: signedUrlTtlSeconds }
+      { expiresIn }
     );
   } catch (error) {
     logger.error({ event: 'storage.signed_url_failed', err: error, fileKey }, 'Signed URL generation failed');
@@ -178,10 +178,13 @@ export const copyPrivateFile = async (sourceFileKey: string, originalName: strin
 /**
  * KAYIT NESNESİNE SÜRELİ EŞLEŞEN DOSYA URL'Sİ EKLEYİCİ
  */
-export const withSignedFileUrl = async <T extends { fileKey?: string | null }>(record: T) => {
+export const withSignedFileUrl = async <T extends { fileKey?: string | null; expiresAt?: Date | null }>(record: T) => {
+  const ttl = record.expiresAt
+    ? Math.min(signedUrlTtlSeconds, Math.floor((record.expiresAt.getTime() - Date.now()) / 1000))
+    : signedUrlTtlSeconds;
   return {
     ...record,
-    fileUrl: record.fileKey ? await createSignedFileUrl(record.fileKey) : null
+    fileUrl: record.fileKey && ttl > 0 ? await createSignedFileUrl(record.fileKey, ttl) : null
   };
 };
 

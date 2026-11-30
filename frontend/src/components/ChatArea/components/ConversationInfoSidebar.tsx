@@ -40,7 +40,7 @@ interface ConversationInfoSidebarProps {
   iconColor: string;
   isDarkMode: boolean;
   lightboxImageUrl: string | null;
-  setLightboxImageUrl: (url: string | null) => void;
+  setLightboxImageUrl: (url: string | null, expiresAt?: string | null) => void;
   avatarProfileUser: User | null;
   setAvatarProfileUser: (user: User | null) => void;
   onStartDirectChat?: (targetUser: User) => void;
@@ -183,7 +183,7 @@ export default function ConversationInfoSidebar({
                         onClick={() => {
                           if (!message.fileUrl) return;
                           if (message.fileType === 'image' || message.fileType?.startsWith('image')) {
-                            setLightboxImageUrl(message.fileUrl);
+                            setLightboxImageUrl(message.fileUrl, message.expiresAt);
                           } else {
                             window.open(message.fileUrl, '_blank', 'noopener,noreferrer');
                           }

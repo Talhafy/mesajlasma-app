@@ -217,8 +217,19 @@ body.dark-theme .message-bubble-deleted {
 }
 
 .message-read-ticks.is-read {
-  color: #7dd3fc;
+  color: var(--read-tick);
   opacity: 1;
+}
+
+.message-unread-divider {
+  margin: 12px 0;
+  border-block: 1px solid var(--border-color);
+  padding: 6px;
+  text-align: center;
+  color: var(--text-color);
+  background: var(--panel-bg);
+  font-size: 13px;
+  font-weight: 600;
 }
 
 .message-attachment {
@@ -1234,4 +1245,28 @@ body.dark-theme .skeleton-bubble {
   display: flex;
   justify-content: center;
   padding: 8px;
+}
+.expiry-overlay { position: fixed; inset: 0; z-index: 10000; display: grid; place-items: center; padding: 16px; background: rgb(8 21 25 / 48%); }
+.expiry-dialog { width: min(100%, 376px); max-height: 92dvh; overflow: auto; box-sizing: border-box; border-radius: 24px; padding: 24px; background: var(--input-bg); color: var(--text-color); box-shadow: 0 20px 70px rgb(0 0 0 / 24%); --timer-accent: #08785e; --timer-tint: #e4f5ed; }
+body.dark-theme .expiry-dialog { --timer-accent: #6dddb3; --timer-tint: #213e36; }
+.expiry-dialog header { display: flex; justify-content: space-between; align-items: flex-start; }
+.expiry-emblem { display: grid; place-items: center; width: 52px; height: 52px; border-radius: 18px; background: var(--timer-tint); color: var(--timer-accent); }
+.expiry-emblem svg { width: 34px; height: 34px; }
+.expiry-close { border: 0; border-radius: 50%; width: 34px; height: 34px; background: var(--panel-bg); color: var(--icon-color); font: 24px/1 sans-serif; cursor: pointer; }
+.expiry-dialog h2 { font-size: 23px; letter-spacing: -.035em; margin: 16px 0 6px; }
+.expiry-dialog p { color: var(--icon-color); font-size: 14px; line-height: 1.5; margin: 0 0 19px; }
+.expiry-dialog fieldset { margin: 0; padding: 0; border: 0; }
+.expiry-dialog legend { margin: 0 0 7px; font-size: 12px; font-weight: 650; color: var(--timer-accent); }
+.expiry-dialog label { display: flex; gap: 14px; align-items: center; min-height: 44px; padding: 0 12px; border-radius: 10px; cursor: pointer; }
+.expiry-dialog label:hover { background: var(--panel-bg); }
+.expiry-dialog label.expiry-selected { background: var(--timer-tint); color: var(--timer-accent); font-weight: 600; }
+.expiry-dialog input { width: 18px; height: 18px; accent-color: var(--timer-accent); margin: 0; }
+.expiry-dialog p[role="alert"] { color: var(--text-color); margin: 10px 0 0; }
+.expiry-indicator { display: inline-flex; align-items: center; gap: 4px; padding: 4px 7px; border: 0; border-radius: 20px; background: var(--input-bg); color: var(--icon-color); font: inherit; font-size: 11px; cursor: pointer; white-space: nowrap; }
+.expiry-indicator svg { width: 15px; height: 15px; }
+.message-expiry-icon { display: inline-flex; }
+.message-expiry-icon svg { width: 13px; height: 13px; }
+@media (max-width: 540px) {
+  .expiry-overlay { align-items: end; padding: 0; }
+  .expiry-dialog { width: 100%; border-radius: 22px 22px 0 0; padding: 22px 24px max(22px, env(safe-area-inset-bottom)); }
 }

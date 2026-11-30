@@ -21,6 +21,7 @@
  */
 
 import type { Message } from '../types/chat';
+import { api } from '../api/httpClient';
 
 export interface StoredDeviceIdentity {
   userId: string;
@@ -120,6 +121,7 @@ export interface EncryptedFileMetadata {
 }
 
 export interface VaultMessageEntry {
+  expiresAt?: string | null;
   id: string;
   conversationId: string;
   senderId: string;
@@ -290,9 +292,11 @@ const decryptRecord = (key: CryptoKey, context: string, record: CipherRecord) =>
 const writeRecordsAtomically = async (
   records: Array<[string, CipherRecord]>,
   deletes: string[] = [],
-  deviceKey?: { userId: string; key: CryptoKey }
+  deviceKey?: { userId: string; key: CryptoKey },
+  expected?: { key: string; iv: string }
 ) => {
   if (!hasIndexedDb()) {
+    if (expected && memoryRecordStore.get(expected.key)?.iv !== expected.iv) return;
     for (const [key, record] of records) memoryRecordStore.set(key, record);
     for (const key of deletes) memoryRecordStore.delete(key);
     return;
@@ -303,8 +307,14 @@ const writeRecordsAtomically = async (
     tx.oncomplete = () => resolve();
     tx.onabort = () => reject(tx.error ?? new Error('Kasa kaydı tamamlanamadı.'));
     const store = tx.objectStore(STORE_RECORDS);
-    for (const [key, record] of records) store.put(record, key);
-    for (const key of deletes) store.delete(key);
+    const write = () => {
+      for (const [key, record] of records) store.put(record, key);
+      for (const key of deletes) store.delete(key);
+    };
+    if (expected) {
+      const current = store.get(expected.key);
+      current.onsuccess = () => { if (current.result?.iv === expected.iv) write(); };
+    } else write();
     if (deviceKey) {
       const keys = tx.objectStore(STORE_KEYS);
       keys.put(deviceKey.key, 'device:' + deviceKey.userId);
@@ -322,6 +332,8 @@ const writeRecordsAtomically = async (
 export const isVaultUnlocked = (userId: string) => !hasIndexedDb() || unlockedKeys.has(userId);
 
 export const lockVault = (userId: string) => {
+  clearTimeout(expiryTimers.get(userId)?.timer);
+  expiryTimers.delete(userId);
   unlockedKeys.delete(userId);
   lockGenerations.set(userId, (lockGenerations.get(userId) ?? 0) + 1);
 };
@@ -439,15 +451,19 @@ const writeEncryptedRecord = async <T>(recordKey: string, payload: T): Promise<v
   await writeRecordsAtomically([await prepareRecord(recordKey, payload)]);
 };
 
-const readEncryptedRecord = async <T>(recordKey: string): Promise<T | null> => {
-  if (!isVaultUnlocked(recordKey.split(':')[1])) return null;
-  const record = hasIndexedDb()
-    ? await idbGet<CipherRecord>(STORE_RECORDS, recordKey)
-    : memoryRecordStore.get(recordKey);
-  if (!record) return null;
+const getCipherRecord = (recordKey: string) => hasIndexedDb()
+  ? idbGet<CipherRecord>(STORE_RECORDS, recordKey) : memoryRecordStore.get(recordKey);
+
+const decodeStoredRecord = async <T>(recordKey: string, record: CipherRecord): Promise<T> => {
   const bytes = new Uint8Array(await decryptRecord(await getMasterKey(recordKey), recordKey, record));
   try { return JSON.parse(textDecoder.decode(bytes)) as T; }
   finally { bytes.fill(0); }
+};
+
+const readEncryptedRecord = async <T>(recordKey: string): Promise<T | null> => {
+  if (!isVaultUnlocked(recordKey.split(':')[1])) return null;
+  const record = await getCipherRecord(recordKey);
+  return record ? decodeStoredRecord<T>(recordKey, record) : null;
 };
 
 export const pinAccountRoot = async (ownerId: string, userId: string, deviceId: string, publicKey: string) => {
@@ -625,6 +641,25 @@ export const listQueuedMlsDeliveries = async (userId: string) => {
   return entries.filter((entry): entry is StoredMlsDelivery => Boolean(entry));
 };
 
+export const finishQueuedMlsDelivery = async (userId: string, item: StoredMlsDelivery, message: Message) => {
+  if (!message.expiresAt) return removeQueuedMlsDelivery(userId, item.conversationId, item.clientId);
+  const records: Array<[string, CipherRecord]> = [];
+  if (message.ciphertext === item.ciphertext && keepUntilExpiry(userId, message.expiresAt)) {
+    const entry: VaultMessageEntry = {
+      id: message.id, conversationId: item.conversationId, senderId: userId, senderUsername: message.sender?.username,
+      senderDeviceId: item.senderDeviceId, clientId: message.clientId, epoch: item.epoch, protocolVersion: 2,
+      isEdit: Boolean(message.editedAt), ciphertext: item.ciphertext, content: item.content,
+      createdAt: message.createdAt ?? new Date().toISOString(), expiresAt: message.expiresAt,
+      encryptedFileMetadata: item.encryptedFileMetadata, fileKey: message.fileKey, fileType: message.fileType,
+      fileName: item.encryptedFileMetadata?.originalFileName, replyToId: message.replyToId
+    };
+    records.push(await prepareRecord(`msg:${userId}:${message.id}`, entry));
+  }
+  await writeRecordsAtomically(records, [
+    `outbox:${userId}:${item.conversationId}:${item.clientId}`, 'sent_ct:' + userId + ':' + await computeCiphertextLookupKey(item.ciphertext)
+  ]);
+};
+
 export const savePendingMlsCommit = (userId: string, state: StoredConversationMlsState, commitData: string) =>
   writeEncryptedRecord('commit:' + userId + ':' + state.conversationId, { state, commitData });
 
@@ -692,7 +727,11 @@ export const saveConversationMlsState = async (
     records.push(await prepareRecord('sent_ct:' + userId + ':' + hash, outgoing));
     records.push(await prepareRecord('outbox:' + userId + ':' + state.conversationId + ':' + outgoing.clientId, outgoing));
   }
-  if (options.received) records.push(await prepareRecord('msg:' + userId + ':' + options.received.id, options.received));
+  if (options.received && keepUntilExpiry(userId, options.received.expiresAt)) {
+    records.push(await prepareRecord('msg:' + userId + ':' + options.received.id, {
+      ...options.received, expiresAt: options.received.expiresAt ?? null
+    }));
+  }
   const deletes: string[] = [];
   if (options.consumeKeyPackage) deletes.push('ekp:' + userId + ':' + options.consumeKeyPackage);
   if (options.clearPendingCommit) deletes.push('commit:' + userId + ':' + state.conversationId);
@@ -703,12 +742,52 @@ export const saveConversationMlsState = async (
 // 3. ÇÖZÜLMÜŞ MESAJ ÖNBELLEĞİ VE YEREL ARAMA / MEDYA İNDEKSİ
 // ============================================================================
 
+const expiryTimers = new Map<string, { at: number; timer: ReturnType<typeof setTimeout> }>();
+
+const keepUntilExpiry = (userId: string, expiresAt?: string | null) => {
+  if (expiresAt == null) return true;
+  const at = Date.parse(expiresAt);
+  if (!(at > Date.now())) return false;
+  if ((expiryTimers.get(userId)?.at ?? Infinity) > at) {
+    clearTimeout(expiryTimers.get(userId)?.timer);
+    const timer = setTimeout(() => {
+      expiryTimers.delete(userId);
+      if (isVaultUnlocked(userId)) void sweepVaultExpiry(userId).catch(() => undefined);
+    }, Math.min(2_147_000_000, Math.max(0, at - Date.now())));
+    expiryTimers.set(userId, { at, timer });
+  }
+  return true;
+};
+
+export const sweepVaultExpiry = async (userId: string) => {
+  const prefix = 'group-history:' + userId + ':';
+  for (const { key } of await idbGetAllWithPrefix(prefix)) await readGroupHistory(userId, key.slice(prefix.length));
+  await listAllLocalMessages(userId);
+};
+
+type GroupArchive = { leftAt: string | null; messages: Message[]; historyId?: string; attachmentsReady?: boolean };
+
+const filterArchive = (userId: string, conversationId: string, archive: GroupArchive) => {
+  const messages = archive.messages.filter((msg) => keepUntilExpiry(userId, msg.expiresAt)).map((msg) =>
+    msg.replyTo && !keepUntilExpiry(userId, msg.replyTo.expiresAt) ? { ...msg, replyTo: undefined, replyToId: undefined } : msg);
+  const files = new Set(messages.map((msg) => msg.fileKey));
+  const deletes = archive.messages.flatMap((msg) => msg.fileKey && !files.has(msg.fileKey)
+    ? [groupFilePrefix(userId, conversationId) + msg.fileKey] : []);
+  return { messages, deletes, changed: messages.length !== archive.messages.length || messages.some((msg, i) => msg !== archive.messages[i]) };
+};
+
 export const readGroupHistory = async (userId: string, conversationId: string) => {
-  const archive = await readEncryptedRecord<{ leftAt: string | null; messages: Message[]; historyId?: string; attachmentsReady?: boolean }>(
-    `group-history:${userId}:${conversationId}`);
-  if (!archive) return null;
+  if (!isVaultUnlocked(userId)) return null;
+  const key = `group-history:${userId}:${conversationId}`;
+  const record = await getCipherRecord(key);
+  if (!record) return null;
+  const archive = await decodeStoredRecord<GroupArchive>(key, record);
+  const { messages, deletes, changed } = filterArchive(userId, conversationId, archive);
+  if (changed) {
+    await writeRecordsAtomically([await prepareRecord(key, { ...archive, messages })], deletes, undefined, { key, iv: record.iv });
+  }
   const cutoff = await readEncryptedRecord<string>(historyCutoffKey(userId, conversationId));
-  return cutoff ? { ...archive, messages: archive.messages.filter((message) => message.createdAt && message.createdAt > cutoff) } : archive;
+  return { ...archive, messages: cutoff ? messages.filter((message) => message.createdAt && message.createdAt > cutoff) : messages };
 };
 
 type LocalAccountHistoryKey = { key: string; inboxKey: string };
@@ -759,16 +838,29 @@ export const saveAccountHistoryUploadMarkers = async (userId: string, entries: {
   await writeRecordsAtomically(records);
 };
 
-export const saveGroupHistory = (userId: string, conversationId: string, archive: NonNullable<Awaited<ReturnType<typeof readGroupHistory>>>) =>
-  writeEncryptedRecord(`group-history:${userId}:${conversationId}`, archive);
+export const saveGroupHistory = async (userId: string, conversationId: string, archive: GroupArchive) => {
+  const { messages, deletes } = filterArchive(userId, conversationId, archive);
+  await writeRecordsAtomically([await prepareRecord(`group-history:${userId}:${conversationId}`, { ...archive, messages })], deletes);
+};
 
 const groupFilePrefix = (userId: string, conversationId: string) => `group-file:${userId}:${conversationId}:`;
 
-export const readGroupAttachment = (userId: string, conversationId: string, fileKey: string) =>
-  readEncryptedRecord<{ bytes: string; mimeType: string }>(groupFilePrefix(userId, conversationId) + fileKey);
+export const readGroupAttachment = async (userId: string, conversationId: string, fileKey: string) => {
+  const key = groupFilePrefix(userId, conversationId) + fileKey;
+  const file = await readEncryptedRecord<{ bytes: string; mimeType: string; expiresAt?: string }>(key);
+  if (file && !keepUntilExpiry(userId, file.expiresAt)) {
+    await deleteEncryptedRecord(key);
+    return null;
+  }
+  return file;
+};
 
-export const saveGroupAttachment = (userId: string, conversationId: string, fileKey: string, bytes: Uint8Array, mimeType: string) =>
-  writeEncryptedRecord(groupFilePrefix(userId, conversationId) + fileKey, { bytes: bytesToBase64(bytes), mimeType });
+export const saveGroupAttachment = async (userId: string, conversationId: string, fileKey: string, bytes: Uint8Array, mimeType: string, expiresAt?: string) => {
+  if (!keepUntilExpiry(userId, expiresAt)) return;
+  const key = groupFilePrefix(userId, conversationId) + fileKey;
+  await writeEncryptedRecord(key, { bytes: bytesToBase64(bytes), mimeType, expiresAt });
+  if (!keepUntilExpiry(userId, expiresAt)) await deleteEncryptedRecord(key);
+};
 
 export const deleteGroupHistory = async (userId: string, conversationId: string) => {
   const [attachments, messages] = await Promise.all([
@@ -829,16 +921,22 @@ export const cacheDecryptedMessage = async (
   userId: string,
   entry: VaultMessageEntry
 ): Promise<void> => {
+  if (!keepUntilExpiry(userId, entry.expiresAt)) return;
   const cutoff = await readEncryptedRecord<string>(historyCutoffKey(userId, entry.conversationId));
   if (cutoff && Date.parse(entry.createdAt) <= Date.parse(cutoff)) return;
-  await writeEncryptedRecord(`msg:${userId}:${entry.id}`, entry);
+  await writeEncryptedRecord(`msg:${userId}:${entry.id}`, { ...entry, expiresAt: entry.expiresAt ?? null });
 };
 
 export const getCachedDecryptedMessage = async (
   userId: string,
   messageId: string
 ): Promise<VaultMessageEntry | null> => {
-  return readEncryptedRecord<VaultMessageEntry>(`msg:${userId}:${messageId}`);
+  const entry = await readEncryptedRecord<VaultMessageEntry>(`msg:${userId}:${messageId}`);
+  if (entry && !keepUntilExpiry(userId, entry.expiresAt)) {
+    await purgeMessageRecord(userId, entry);
+    return null;
+  }
+  return entry;
 };
 
 const computeCiphertextLookupKey = async (ciphertext: string): Promise<string> => {
@@ -855,34 +953,75 @@ export const getCachedOutgoingPlaintextByCiphertext = async (
   return readEncryptedRecord<import('./mlsClient').MlsApplicationPlaintext>(`sent_ct:${userId}:${lookup}`);
 };
 
+const purgeMessageRecord = async (userId: string, entry: VaultMessageEntry) => {
+  const keys = [`msg:${userId}:${entry.id}`, `account-history-uploaded:${userId}:${entry.id}`];
+  if (entry.fileKey && entry.expiresAt) keys.push(groupFilePrefix(userId, entry.conversationId) + entry.fileKey);
+  if (entry.ciphertext) keys.push('sent_ct:' + userId + ':' + await computeCiphertextLookupKey(entry.ciphertext));
+  await writeRecordsAtomically([], keys);
+};
+
+// Older caches and backups omitted expiry. Only the server can distinguish a permanent message from an expired one.
+const resolveLegacyLifetimes = async (userId: string, entries: VaultMessageEntry[]) => {
+  const resolved = new Map<string, string | null>();
+  for (let offset = 0; offset < entries.length; offset += 100) {
+    const ids = entries.slice(offset, offset + 100).map((entry) => entry.id);
+    const { data } = await api.post<{ userId: string; messages: { id: string; expiresAt: string | null }[] }>('/messages/lifetimes', { ids });
+    if (data.userId !== userId) throw new Error('Mesaj süreleri bu hesaba ait değil.');
+    for (const row of data.messages) resolved.set(row.id, row.expiresAt);
+  }
+  return resolved;
+};
+
 export const listAllLocalMessages = async (userId: string): Promise<VaultMessageEntry[]> => {
+  if (!isVaultUnlocked(userId)) return [];
   const rawRecords = await idbGetAllWithPrefix(`msg:${userId}:`);
   const entries: VaultMessageEntry[] = [];
   const cutoffs = new Map<string, string | null>();
+  const legacy: VaultMessageEntry[] = [];
+  const revisions = new Map<string, string>();
   for (const item of rawRecords) {
-    const parsed = await readEncryptedRecord<VaultMessageEntry>(item.key);
-    if (!parsed) continue;
+    const parsed = await decodeStoredRecord<VaultMessageEntry>(item.key, item.value);
+    if (!keepUntilExpiry(userId, parsed.expiresAt)) { await purgeMessageRecord(userId, parsed); continue; }
     if (!cutoffs.has(parsed.conversationId)) {
       cutoffs.set(parsed.conversationId, await readEncryptedRecord<string>(historyCutoffKey(userId, parsed.conversationId)));
     }
     const cutoff = cutoffs.get(parsed.conversationId);
-    if (!cutoff || Date.parse(parsed.createdAt) > Date.parse(cutoff)) entries.push(parsed);
+    if (!cutoff || Date.parse(parsed.createdAt) > Date.parse(cutoff)) {
+      if (parsed.expiresAt === undefined) {
+        legacy.push(parsed);
+        revisions.set(parsed.id, item.value.iv);
+      }
+      else entries.push(parsed);
+    }
   }
-  return entries.sort(
+  if (legacy.length) {
+    const resolved = await resolveLegacyLifetimes(userId, legacy).catch(() => null);
+    if (resolved) for (const entry of legacy) {
+      const end = resolved.get(entry.id);
+      if (end === undefined || !keepUntilExpiry(userId, end)) { await purgeMessageRecord(userId, entry); continue; }
+      const key = `msg:${userId}:${entry.id}`;
+      await writeRecordsAtomically([await prepareRecord(key, { ...entry, expiresAt: end })], [], undefined, { key, iv: revisions.get(entry.id)! });
+      const current = await getCachedDecryptedMessage(userId, entry.id);
+      if (current && current.expiresAt !== undefined) entries.push(current);
+    }
+  }
+  return entries.filter((entry) => keepUntilExpiry(userId, entry.expiresAt)).sort(
     (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
   );
 };
 
 export const searchLocalMessages = async (
   userId: string,
-  query: string
+  query: string,
+  conversationId?: string
 ): Promise<VaultMessageEntry[]> => {
   const normalized = query.trim().toLocaleLowerCase('tr-TR');
   if (!normalized) return [];
 
   const allMessages = await listAllLocalMessages(userId);
   return allMessages
-    .filter((msg) => msg.content && msg.content.toLocaleLowerCase('tr-TR').includes(normalized))
+    .filter((msg) => (!conversationId || msg.conversationId === conversationId) &&
+      [msg.content, msg.fileName].some((value) => value?.toLocaleLowerCase('tr-TR').includes(normalized)))
     .slice(0, 30);
 };
 
@@ -891,7 +1030,7 @@ export const getLocalConversationMedia = async (
   conversationId: string
 ): Promise<{
   mediaMessages: VaultMessageEntry[];
-  linkItems: Array<{ messageId: string; url: string; createdAt: string }>;
+  linkItems: Array<{ messageId: string; url: string; createdAt: string; expiresAt?: string | null }>;
 }> => {
   const allMessages = await listAllLocalMessages(userId);
   const convMessages = allMessages.filter((m) => m.conversationId === conversationId);
@@ -902,6 +1041,7 @@ export const getLocalConversationMedia = async (
     return urls.map((url) => ({
       messageId: m.id,
       url,
+      expiresAt: m.expiresAt,
       createdAt: m.createdAt
     }));
   });
@@ -924,7 +1064,7 @@ export const exportVaultHistory = async (userId: string): Promise<VaultBackupSna
     exportedAt: new Date().toISOString(),
     userId,
     conversationStates: [],
-    messages
+    messages: messages.filter((message) => message.expiresAt === null)
   };
 };
 
@@ -936,8 +1076,12 @@ export const importVaultHistory = async (
     throw new Error('Geçmiş arşivi bu hesaba ait olmalı ve canlı MLS durumu içermemeli.');
   }
   let importedMessages = 0;
-  for (const msg of snapshot.messages || []) {
-    await cacheDecryptedMessage(userId, msg);
+  const entries = snapshot.messages || [];
+  const legacy = entries.filter((msg) => msg.expiresAt === undefined);
+  const resolved = await resolveLegacyLifetimes(userId, legacy);
+  for (const msg of entries) {
+    if ((msg.expiresAt === undefined ? resolved.get(msg.id) : msg.expiresAt) !== null) continue;
+    await cacheDecryptedMessage(userId, { ...msg, expiresAt: null });
     importedMessages++;
   }
 
@@ -953,6 +1097,8 @@ export const saveRecoveryKeyHint = async (userId: string, hint: string): Promise
 };
 
 export const clearMemoryVaultForTests = (): void => {
+  for (const { timer } of expiryTimers.values()) clearTimeout(timer);
+  expiryTimers.clear();
   memoryKeyStore.clear();
   memoryRecordStore.clear();
 };

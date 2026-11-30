@@ -1,6 +1,6 @@
 import { act, renderHook, waitFor } from '@testing-library/react';
 import { beforeEach, expect, it, vi } from 'vitest';
-import type { Conversation, Message } from '../types/chat';
+import type { Conversation, Message, User } from '../types/chat';
 import type { TypedSocket } from '../types/socket';
 import { useChatManager } from './useChatManager';
 
@@ -19,6 +19,7 @@ vi.mock('../api/httpClient', () => ({ api }));
 vi.mock('../crypto/fileCrypto', () => ({ cacheGroupAttachment }));
 vi.mock('../crypto/vault', () => ({
   isVaultUnlocked: () => true,
+  sweepVaultExpiry: async () => undefined,
   clearLocalConversationHistory,
   readGroupHistory,
   saveGroupHistory,
@@ -130,12 +131,12 @@ const group = { id: 'group', isGroup: true, isActive: false, leftAt: '2026-11-20
 const first = { id: 'first', conversationId: group.id, senderId: otherUser.id, content: 'İlk mesaj' } satisfies Message;
 const last = { ...first, id: 'last', content: 'Son mesaj' };
 
-const renderChat = () => {
+const renderChat = (currentUser: User = user) => {
   const socket = { on: vi.fn(), off: vi.fn(), emit: vi.fn() };
   const onlineUserIds = new Set<string>();
   const hook = renderHook(() => useChatManager({
     socket: socket as unknown as TypedSocket,
-    currentUser: user,
+    currentUser,
     onlineUserIds,
     onlineUserIdsRef: { current: onlineUserIds }
   }));
@@ -146,6 +147,65 @@ beforeEach(() => {
   vi.resetAllMocks();
   readGroupHistory.mockResolvedValue(null);
   decryptMessageList.mockImplementation(async (_userId, messages) => messages);
+});
+
+it('keeps an early read receipt for a timed message and expires it on schedule after the timer is turned off', async () => {
+  vi.useFakeTimers();
+  try {
+    const sentAt = new Date('2026-11-30T10:00:00Z');
+    vi.setSystemTime(sentAt);
+    const { result, socket } = renderChat({ ...user, readReceiptsOn: true });
+    const conversation = { id: 'direct', isGroup: false, disappearingDurationSeconds: 3600 };
+    const timed = {
+      id: 'timed', conversationId: conversation.id, senderId: user.id, content: 'Süreli mesaj',
+      createdAt: sentAt.toISOString(), expiresAt: new Date(sentAt.getTime() + 3_600_000).toISOString(), readByIds: []
+    } satisfies Message;
+    const initialSubscriptions = socket.on.mock.calls.length;
+    act(() => result.current.setActiveConversation(conversation));
+    const rejoin = socket.on.mock.calls.slice(initialSubscriptions).find(([event]) => event === 'connect')?.[1];
+    act(() => rejoin());
+    expect(socket.emit).toHaveBeenCalledWith('odaya_katil', conversation.id);
+
+    const receiveRead = socket.on.mock.calls.find(([event]) => event === 'mesajlar_okundu')?.[1];
+    const updateTimer = socket.on.mock.calls.find(([event]) => event === 'sohbet_ayarlari_guncellendi')?.[1];
+    act(() => receiveRead({ conversationId: conversation.id, readByUserId: otherUser.id, readThroughAt: timed.createdAt }));
+    act(() => result.current.setMessages([timed]));
+    expect(result.current.messages[0]).toMatchObject({ readByIds: [otherUser.id], expiresAt: timed.expiresAt });
+    expect(api.post).not.toHaveBeenCalled();
+
+    await act(() => vi.advanceTimersByTimeAsync(15 * 60_000));
+    act(() => updateTimer({ conversationId: conversation.id, disappearingDurationSeconds: null }));
+    expect(result.current.activeConversation?.disappearingDurationSeconds).toBeNull();
+    const permanent = { ...timed, id: 'permanent', createdAt: new Date().toISOString(), expiresAt: undefined };
+    act(() => result.current.setMessages([timed, permanent]));
+    expect(result.current.messages.map((message) => message.readByIds)).toEqual([[otherUser.id], []]);
+    await act(() => vi.advanceTimersByTimeAsync(45 * 60_000));
+    expect(result.current.messages).toEqual([permanent]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each([true, false])('marks a timed message as read after decryption with the reader preference %s', async (readReceiptsOn) => {
+  const { result } = renderChat({ ...user, readReceiptsOn });
+  const conversation = { id: 'direct', isGroup: false, disappearingDurationSeconds: 3600 };
+  const timed = {
+    id: 'timed', conversationId: conversation.id, senderId: otherUser.id, content: '', protocolVersion: 2,
+    createdAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+    ciphertext: 'encrypted', decryptionPending: true
+  } satisfies Message;
+  api.post.mockResolvedValue({ data: conversation });
+  api.get.mockImplementation(async (path: string) => ({ data: { items: path.endsWith('/messages') ? [timed] : [conversation] } }));
+  await act(() => result.current.startChat(otherUser));
+  expect(result.current.messages).toEqual([timed]);
+  expect(api.post).toHaveBeenCalledExactlyOnceWith('/conversations/direct', { targetUserId: otherUser.id });
+
+  decryptMessageList.mockResolvedValue([{ ...timed, content: 'Süreli mesaj', decryptionPending: false }]);
+  act(() => { window.dispatchEvent(new Event('message-vault-unlocked')); });
+  await waitFor(() => expect(result.current.messages[0]).toMatchObject({ content: 'Süreli mesaj', decryptionPending: false }));
+  expect(api.post.mock.calls.slice(1)).toEqual([
+    ['/conversations/direct/read', { lastReadMessageId: timed.id, emitReceipt: readReceiptsOn }]
+  ]);
 });
 
 it('refreshes every directory page when another account finishes setting up its vault', async () => {

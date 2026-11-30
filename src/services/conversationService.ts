@@ -246,11 +246,12 @@ export const updateDisappearingMode = async (conversationId: string, userId: str
 
   const updated = await prisma.conversation.update({
     where: { id: conversationId },
-    data: { disappearingDurationSeconds: durationSeconds && durationSeconds > 0 ? durationSeconds : null }
+    data: { disappearingDurationSeconds: durationSeconds && durationSeconds > 0 ? durationSeconds : null },
+    select: { disappearingDurationSeconds: true, participants: { where: { isActive: true }, select: { userId: true } } }
   });
 
   if (io) {
-    io.to(conversationId).emit('sohbet_ayarlari_guncellendi', {
+    io.to(updated.participants.map((member) => member.userId)).emit('sohbet_ayarlari_guncellendi', {
       conversationId,
       disappearingDurationSeconds: updated.disappearingDurationSeconds
     });

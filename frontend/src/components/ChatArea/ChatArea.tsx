@@ -35,8 +35,11 @@ import {
   encryptOutgoingMessage
 } from '../../crypto/mlsClient';
 import { encryptAttachmentFile } from '../../crypto/fileCrypto';
-import { getLocalConversationMedia, type EncryptedFileMetadata } from '../../crypto/vault';
+import { getLocalConversationMedia, searchLocalMessages, type EncryptedFileMetadata } from '../../crypto/vault';
 import { useConfirm } from '../../context/useConfirm';
+import MessageSearchSnippet from '../UI/MessageSearchSnippet';
+import DisappearingSettings from './components/DisappearingSettings';
+import { durationLabel, stillVisible, useExpiryClock } from '../../hooks/useExpiryClock';
 import {
   buildTimelineWithDateSeparators,
   formatDetailedDate,
@@ -62,6 +65,7 @@ interface ChatAreaProps {
   newMessage: string;
   setNewMessage: (val: string) => void;
   mesajGonder: (replyToId?: string) => Promise<void>;
+  firstUnreadMessageId: string | null;
   messagesEndRef: RefObject<HTMLDivElement | null>;
   openGroupSettings: () => void;
   onDeleteConversationHistory: (conversationId: string) => void;
@@ -84,7 +88,7 @@ interface ChatAreaProps {
   onToggleConversationPin: (conversationId: string) => void;
   onToggleConversationArchive: (conversationId: string) => void;
   onToggleConversationMute: (conversationId: string) => void;
-  onSetDisappearingMode: (conversationId: string, durationSeconds: number | null) => void;
+  onSetDisappearingMode: (conversationId: string, durationSeconds: number | null) => Promise<void>;
   onStartCall: (callType: 'audio' | 'video') => void;
   socketConnectionStatus: 'connected' | 'inactive' | 'reconnecting' | 'disconnected';
   onStartDirectChat?: (targetUser: User) => void;
@@ -101,7 +105,7 @@ const formatSeconds = (totalSeconds: number) => {
 
 export default function ChatArea({
   currentUser, activeConversation, selectedUser, messages, newMessage: newMessageProp,
-  setMessages, setNewMessage: setNewMessageProp, mesajGonder, messagesEndRef, openGroupSettings, closeChat, isDarkMode,
+  setMessages, setNewMessage: setNewMessageProp, mesajGonder, firstUnreadMessageId, messagesEndRef, openGroupSettings, closeChat, isDarkMode,
   onDeleteConversationHistory, onDeleteMessageForMe, onClearPersonalHistory, messageFocus, onFocusMessage, hasNewer,
   usersList, groupMembers, loadMoreMessages, hasMore, isLoadingMore, typingUsername, recordingUsername, onTyping, onVoiceRecording,
   onToggleConversationPin, onToggleConversationArchive, onToggleConversationMute, onSetDisappearingMode,
@@ -113,10 +117,16 @@ export default function ChatArea({
   // ARAMA VE MENÜ DURUMLARI
   const [isSearchOpen, setIsSearchOpen] = useState(false);
   const [messageSearchTerm, setMessageSearchTerm] = useState('');
+  const [localSearch, setLocalSearch] = useState<{
+    conversationId: string;
+    query: string;
+    matches?: Awaited<ReturnType<typeof searchLocalMessages>>;
+  } | null>(null);
   const [isConversationInfoOpen, setIsConversationInfoOpen] = useState(false);
   const [conversationInfoTab, setConversationInfoTab] = useState<ConversationInfoTab>('media');
-  const [mediaPanelData, setMediaPanelData] = useState<{ mediaMessages: Message[]; linkItems: Array<{ messageId: string; url: string; createdAt?: string }> }>({ mediaMessages: [], linkItems: [] });
+  const [mediaPanelData, setMediaPanelData] = useState<{ mediaMessages: Message[]; linkItems: Array<{ messageId: string; url: string; createdAt?: string; expiresAt?: string | null }> }>({ mediaMessages: [], linkItems: [] });
   const [conversationStarredMessages, setConversationStarredMessages] = useState<Message[]>([]);
+  const sidebarRequest = useRef(0);
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
   const [showAttachmentMenu, setShowAttachmentMenu] = useState(false);
   const [isChatMenuOpen, setIsChatMenuOpen] = useState(false);
@@ -140,7 +150,8 @@ export default function ChatArea({
 
   // UX ENHANCEMENTS: CHAT LOADING SKELETON & IMAGE LIGHTBOX
   const [isLoadingChat, setIsLoadingChat] = useState(false);
-  const [lightboxImageUrl, setLightboxImageUrl] = useState<string | null>(null);
+  const [lightbox, setLightbox] = useState<{ url: string; expiresAt?: string | null } | null>(null);
+  const setLightboxImageUrl = (url: string | null, expiresAt?: string | null) => setLightbox(url ? { url, expiresAt } : null);
   
   // OFFLINE MODE: GEÇİCİ MESAJ KUYRUĞU
   const [offlineQueue, setOfflineQueue] = useState<Message[]>([]);
@@ -270,9 +281,7 @@ export default function ChatArea({
 
   // TEMA RENKLERİ
   const panelBg = isDarkMode ? '#202c33' : '#f0f2f5';
-  const isDisappearingMode = Boolean(activeConversation?.disappearingDurationSeconds);
-  const baseChatBg = isDarkMode ? '#0b141a' : '#efeae2';
-  const chatBg = isDisappearingMode ? (isDarkMode ? '#0f241f' : '#e5f5ee') : baseChatBg;
+  const chatBg = isDarkMode ? '#0b141a' : '#efeae2';
   const textColor = isDarkMode ? '#e9edef' : '#111b21';
   const iconColor = isDarkMode ? '#aebac1' : '#54656f';
   const borderColor = isDarkMode ? '#313d45' : '#d1d7db';
@@ -294,12 +303,29 @@ export default function ChatArea({
     return [currentUser.id, partnerId].filter((id): id is string => Boolean(id));
   }, [activeConversation?.isGroup, activeConversation?.otherUser?.id, currentUser.id, groupMembers, selectedUser?.id]);
 
+  useEffect(() => {
+    const conversationId = activeConversation?.id;
+    const query = messageSearchTerm.trim();
+    if (!isSearchOpen || !conversationId || query.length < 2) return;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void searchLocalMessages(currentUser.id, query, conversationId).then((matches) => {
+        if (!cancelled) setLocalSearch({ conversationId, query, matches });
+      }).catch(() => {
+        if (!cancelled) setLocalSearch({ conversationId, query });
+      });
+    }, 140);
+    return () => { cancelled = true; window.clearTimeout(timer); };
+  }, [activeConversation?.id, currentUser.id, isSearchOpen, messageSearchTerm]);
+
 
   // F5 GEREKTİRMEDEN ANLIK VERİ YENİLEME FONKSİYONU
   const isReadOnlyHistory = isReadOnlyGroup(activeConversation);
   const fetchSidebarData = useCallback(() => {
     if (!activeConversation?.id || !isConversationInfoOpen || isReadOnlyHistory) return;
     const convId = activeConversation.id;
+    const cutoff = activeConversation.historyClearedAt;
+    const request = ++sidebarRequest.current;
 
     Promise.all([
       api.get(`/conversations/${convId}/media`).catch(() => ({ data: { mediaMessages: [], linkItems: [] } })),
@@ -310,7 +336,7 @@ export default function ChatArea({
           currentUser.id,
           (serverRes.data?.mediaMessages || []) as Message[]
         );
-        const serverLinks: Array<{ messageId: string; url: string; createdAt?: string }> =
+        const serverLinks: typeof mediaPanelData.linkItems =
           serverRes.data?.linkItems || [];
 
         const seenLinkKeys = new Set(serverLinks.map((l) => `${l.messageId}:${l.url}`));
@@ -323,21 +349,28 @@ export default function ChatArea({
           }
         }
 
-        setMediaPanelData({
-          mediaMessages: serverMedia.filter((message) => !isPendingMessageDecryption(message)),
-          linkItems: mergedLinks
+        if (request === sidebarRequest.current) setMediaPanelData({
+          mediaMessages: serverMedia.filter((message) => !isPendingMessageDecryption(message) &&
+            (!cutoff || (message.createdAt && message.createdAt > cutoff))),
+          linkItems: mergedLinks.filter((link) => !cutoff || (link.createdAt && link.createdAt > cutoff))
         });
       })
-      .catch(() => setMediaPanelData({ mediaMessages: [], linkItems: [] }));
+      .catch(() => {
+        if (request === sidebarRequest.current) setMediaPanelData({ mediaMessages: [], linkItems: [] });
+      });
 
 
     api.get('/messages/starred')
       .then(async (response) => {
         const starredInConversation = (response.data as Message[]).filter((message) => message.conversationId === convId);
         const decryptedStarred = await decryptMessageList(currentUser.id, starredInConversation);
-        setConversationStarredMessages(decryptedStarred.filter((message) => !isPendingMessageDecryption(message)));
+        if (request === sidebarRequest.current) setConversationStarredMessages(decryptedStarred.filter((message) =>
+          !isPendingMessageDecryption(message) && (!cutoff || (message.createdAt && message.createdAt > cutoff))
+        ));
       })
-      .catch(() => setConversationStarredMessages([]));
+      .catch(() => {
+        if (request === sidebarRequest.current) setConversationStarredMessages([]);
+      });
   }, [activeConversation?.id, activeConversation?.historyClearedAt, isConversationInfoOpen, isReadOnlyHistory, currentUser.id]);
 
 
@@ -345,6 +378,12 @@ export default function ChatArea({
     if (activeConversation?.id) {
       setReplyingTo(null);
       setIsConversationInfoOpen(false);
+      setMediaPanelData({ mediaMessages: [], linkItems: [] });
+      setConversationStarredMessages([]);
+      setIsSearchOpen(false);
+      setMessageSearchTerm('');
+      setLocalSearch(null);
+      setEditingMessage(null);
       cancelFile();
     }
   }, [activeConversation?.id, cancelFile, setReplyingTo]);
@@ -369,6 +408,7 @@ export default function ChatArea({
   // Mesajlar her değiştiğinde (yeni mesaj geldiğinde) yan paneli otomatik güncelle
   useEffect(() => {
     fetchSidebarData();
+    return () => { sidebarRequest.current += 1; };
   }, [fetchSidebarData, messages]);
 
   useEffect(() => {
@@ -382,7 +422,6 @@ export default function ChatArea({
     }
 
     if (previousDisappearingModeRef.current !== undefined && previousDisappearingModeRef.current !== currentMode) {
-      const timestamp = new Date().toLocaleString('tr-TR', { dateStyle: 'short', timeStyle: 'short' });
       setSystemTimelineEntries((previous) => {
         if (!conversationId) return previous;
         return [
@@ -390,7 +429,7 @@ export default function ChatArea({
           {
             id: crypto.randomUUID(),
             conversationId,
-            text: currentMode ? `Kaybolan mesaj modu açıldı • ${timestamp}` : `Kaybolan mesaj modu kapatıldı • ${timestamp}`,
+            text: currentMode ? `Yeni mesajlar ${durationLabel(currentMode)} sonra kaybolacak.` : 'Süreli mesajlar kapatıldı.',
             createdAt: new Date().toISOString()
           }
         ];
@@ -833,20 +872,42 @@ export default function ChatArea({
     return () => window.clearTimeout(timer);
   }, [messageFocus, activeConversation?.id, messageSearchTerm, focusIsLoaded, isLoadingChat]);
 
+  const now = useExpiryClock([...(localSearch?.matches ?? []), ...mediaPanelData.mediaMessages, ...mediaPanelData.linkItems,
+    ...conversationStarredMessages, replyingTo, editingMessage, messageInfo, lightbox, ...forwardMessages]);
+  useEffect(() => {
+    if (replyingTo && !stillVisible(replyingTo, now)) setReplyingTo(null);
+    if (editingMessage && !stillVisible(editingMessage, now)) setEditingMessage(null);
+    if (messageInfo && !stillVisible(messageInfo, now)) setMessageInfo(null);
+    if (lightbox && !stillVisible(lightbox, now)) setLightbox(null);
+    if (forwardMessages.some((msg) => !stillVisible(msg, now))) setForwardMessages(forwardMessages.filter((msg) => stillVisible(msg, now)));
+  }, [now, replyingTo, editingMessage, messageInfo, lightbox, forwardMessages, setReplyingTo]);
   if (!activeConversation && !selectedUser) {
     return <EmptyChatState panelBg={panelBg} textColor={textColor} iconColor={iconColor} />;
   }
 
-  const displayedMessages = messages.filter((message) => !isPendingMessageDecryption(message) && (
-    !messageSearchTerm.trim() || message.content.toLowerCase().includes(messageSearchTerm.toLowerCase())
-  ));
+  const displayedMessages = messages.filter((message) => stillVisible(message, now) && !isPendingMessageDecryption(message));
+  const query = messageSearchTerm.trim();
+  const normalizedQuery = query.toLocaleLowerCase('tr-TR');
+  const localResult = localSearch?.conversationId === activeConversation?.id && localSearch?.query === query ? localSearch : null;
+  const searchResults = new Map<string, { id: string; text: string; fileName?: string; createdAt?: string; sender?: string }>();
+  if (isSearchOpen && query.length >= 2) {
+    const cutoff = activeConversation?.historyClearedAt;
+    for (const entry of localResult?.matches ?? []) {
+      if (!stillVisible(entry, now) || (cutoff && entry.createdAt <= cutoff)) continue;
+      searchResults.set(entry.id, { id: entry.id, text: entry.content || '', fileName: entry.fileName ?? undefined, createdAt: entry.createdAt, sender: entry.senderUsername });
+    }
+    for (const message of displayedMessages) {
+      if (message.isDeletedForEveryone || ![message.content, message.fileName].some((value) => value?.toLocaleLowerCase('tr-TR').includes(normalizedQuery))) continue;
+      searchResults.set(message.id, { id: message.id, text: message.content, fileName: message.fileName, createdAt: message.createdAt, sender: message.sender?.username });
+    }
+  }
 
   const conversationOfflineMessages = offlineQueue.filter(m => m.conversationId === activeConversation?.id);
   const combinedMessages = [...displayedMessages, ...conversationOfflineMessages];
 
   const pinnedMessages = displayedMessages.filter(m => m.isPinned);
-  const mediaMessages = mediaPanelData.mediaMessages;
-  const linkItems = mediaPanelData.linkItems;
+  const mediaMessages = mediaPanelData.mediaMessages.filter((msg) => stillVisible(msg, now));
+  const linkItems = mediaPanelData.linkItems.filter((link) => stillVisible(link, now));
   const conversationSystemEntries = activeConversation?.id
     ? systemTimelineEntries.filter((entry) => entry.conversationId === activeConversation.id &&
         (!activeConversation.historyClearedAt || entry.createdAt > activeConversation.historyClearedAt))
@@ -867,13 +928,6 @@ export default function ChatArea({
       : chatPartner?.lastSeenAt
         ? `Son görülme: ${new Date(chatPartner.lastSeenAt).toLocaleString('tr-TR', { dateStyle: 'short', timeStyle: 'short' })}`
         : '';
-
-  const disappearingOptions: Array<{ label: string; description: string; seconds: number | null }> = [
-    { label: 'Kapalı', description: 'Mesajlar normal şekilde kalır.', seconds: null },
-    { label: '1 saat', description: 'Yeni mesajlar 1 saat sonra silinir.', seconds: 3600 },
-    { label: '24 saat', description: 'Günlük ve dengeli mod.', seconds: 86400 },
-    { label: '7 gün', description: 'Daha uzun süreli geçici sohbet.', seconds: 604800 }
-  ];
 
   return (
     <div className="chat-area-wrapper" style={{ position: 'relative', display: 'flex', height: '100%', width: '100%', overflow: 'hidden' }}>
@@ -958,41 +1012,11 @@ export default function ChatArea({
           </div>
         )}
         
-        {/* KAYBOLAN MESAJ MODALI */}
-        {isDisappearingSettingsOpen && activeConversation?.id && (
-          <div className="settings-overlay" onClick={() => setIsDisappearingSettingsOpen(false)} style={{ position: 'fixed', inset: 0, zIndex: 10000, background: 'rgba(0,0,0,0.42)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '20px' }}>
-            <div onClick={(event) => event.stopPropagation()} style={{ width: '430px', maxWidth: '100%', background: panelBg, border: `1px solid ${borderColor}`, borderRadius: '18px', boxShadow: '0 24px 70px rgba(0,0,0,0.38)', color: textColor, overflow: 'hidden' }}>
-              <div style={{ padding: '18px 18px 14px', background: isDisappearingMode ? 'linear-gradient(135deg, #0f8f6f, #145c4d)' : inputBg }}>
-                <div style={{ fontSize: '12px', fontWeight: 800, color: isDisappearingMode ? '#ffe3c2' : '#f97316' }}>Kaybolan mesaj modu</div>
-                <h3 style={{ margin: '4px 0 6px', fontSize: '19px', color: isDisappearingMode ? 'white' : textColor }}>Mesajlar ne kadar sonra kaybolsun?</h3>
-                <p style={{ margin: 0, fontSize: '13px', color: isDisappearingMode ? '#ffe3c2' : iconColor }}>Bu ayar açıldıktan sonra gönderilen yeni mesajlara uygulanır.</p>
-              </div>
-
-              <div style={{ padding: '14px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
-                {disappearingOptions.map((option) => {
-                  const isSelected = option.seconds === (activeConversation.disappearingDurationSeconds ?? null);
-                  return (
-                    <button
-                      key={option.label}
-                      onClick={() => {
-                        onSetDisappearingMode(activeConversation.id, option.seconds);
-                        setIsDisappearingSettingsOpen(false);
-                      }}
-                      style={{ border: `1px solid ${isSelected ? '#f97316' : borderColor}`, background: isSelected ? (isDarkMode ? 'rgba(249, 115, 22,0.18)' : '#ffedd5') : inputBg, color: textColor, borderRadius: '14px', padding: '12px 14px', cursor: 'pointer', textAlign: 'left', display: 'flex', justifyContent: 'space-between', gap: '12px', alignItems: 'center' }}
-                    >
-                      <span>
-                        <strong style={{ display: 'block', fontSize: '14px' }}>{option.label}</strong>
-                        <span style={{ display: 'block', fontSize: '12px', color: iconColor, marginTop: '3px' }}>{option.description}</span>
-                      </span>
-                      <span style={{ color: isSelected ? '#f97316' : iconColor, fontWeight: 800 }}>{isSelected ? '✓' : '○'}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          </div>
+        {isDisappearingSettingsOpen && activeConversation && (
+          <DisappearingSettings key={activeConversation.id} value={activeConversation.disappearingDurationSeconds ?? null}
+            save={(value) => onSetDisappearingMode(activeConversation.id, value)}
+            close={() => setIsDisappearingSettingsOpen(false)} />
         )}
-
         {/* SABİTLENMİŞ MESAJ BANNERI */}
         {pinnedMessages.length > 0 && (
           <div
@@ -1022,7 +1046,27 @@ export default function ChatArea({
         {/* ARAMA ÇUBUĞU */}
         {isSearchOpen && (
           <div className="chat-search-bar" style={{ padding: '10px 20px', background: panelBg, borderBottom: `1px solid ${borderColor}` }}>
-            <input type="text" className="global-search-input" placeholder="Bu sohbette ara..." value={messageSearchTerm} onChange={(e) => setMessageSearchTerm(e.target.value)} autoFocus style={{ width: '100%', padding: '10px 15px', borderRadius: '8px', border: `1px solid ${borderColor}`, background: inputBg, color: textColor, outline: 'none' }} />
+            <input type="search" className="global-search-input" placeholder="Bu sohbette ara" aria-label="Bu sohbette ara" value={messageSearchTerm}
+              onChange={(event) => setMessageSearchTerm(event.target.value)}
+              onKeyDown={(event) => { if (event.key === 'Escape') { setIsSearchOpen(false); setMessageSearchTerm(''); } }}
+              autoFocus style={{ width: '100%', padding: '10px 15px', borderRadius: '8px', border: `1px solid ${borderColor}`, background: inputBg, color: textColor }} />
+            {query.length >= 2 && (
+              <div className="chat-search-results" aria-label="Sohbet arama sonuçları">
+                {!localResult && <p role="status">Geçmiş aranıyor…</p>}
+                {localResult && !localResult.matches && <p role="status">Yerel geçmiş aranamadı.</p>}
+                {localResult?.matches && !searchResults.size && <p role="status">Mesaj bulunamadı.</p>}
+                {[...searchResults.values()].sort((a, b) => (b.createdAt ?? '').localeCompare(a.createdAt ?? '')).map((hit) => (
+                  <button type="button" key={hit.id} onClick={() => {
+                    setIsSearchOpen(false);
+                    setMessageSearchTerm('');
+                    scrollToMessage(hit.id);
+                  }}>
+                    <small>{hit.sender || 'Mesaj'} · {formatDetailedDate(hit.createdAt)}</small>
+                    <span><MessageSearchSnippet text={hit.text} alternate={hit.fileName} query={query} /></span>
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         )}
 
@@ -1064,6 +1108,7 @@ export default function ChatArea({
               {timelineItemsWithDateSeparators.map((item) => (
                 <MessageBubble
                   key={item.id}
+                  firstUnread={item.id === firstUnreadMessageId}
                   item={item}
                   currentUser={currentUser}
                   activeConversation={activeConversation}
@@ -1266,7 +1311,7 @@ export default function ChatArea({
         isBlockedLocally={isBlockedLocally}
         mediaMessages={mediaMessages}
         linkItems={linkItems}
-        conversationStarredMessages={conversationStarredMessages}
+        conversationStarredMessages={conversationStarredMessages.filter((msg) => stillVisible(msg, now))}
         conversationInfoTab={conversationInfoTab}
         setConversationInfoTab={setConversationInfoTab}
         scrollToMessage={scrollToMessage}
@@ -1276,7 +1321,7 @@ export default function ChatArea({
         textColor={textColor}
         iconColor={iconColor}
         isDarkMode={isDarkMode}
-        lightboxImageUrl={lightboxImageUrl}
+        lightboxImageUrl={lightbox && stillVisible(lightbox, now) ? lightbox.url : null}
         setLightboxImageUrl={setLightboxImageUrl}
         avatarProfileUser={avatarProfileUser}
         setAvatarProfileUser={setAvatarProfileUser}

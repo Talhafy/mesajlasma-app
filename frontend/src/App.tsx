@@ -29,7 +29,7 @@ import AccountVaultGate from './components/Auth/AccountVaultGate';
 import AvatarViewerModal from './components/Modals/AvatarViewerModal';
 import { api } from './api/httpClient';
 import { unwrapItems } from './api/pagination';
-import type { Message, User } from './types/chat';
+import type { Conversation, Message, User } from './types/chat';
 import { isReadOnlyGroup } from './types/chat';
 import {
   closeRefreshSession,
@@ -178,6 +178,7 @@ export default function App() {
     usersList,
     groupsList,
     conversationList,
+    firstUnreadMessageId,
     selectedUser,
     activeConversation,
     messages,
@@ -808,13 +809,11 @@ export default function App() {
   };
 
   const handleSetDisappearingMode = async (conversationId: string, durationSeconds: number | null) => {
-    try {
-      const response = await api.put(`/conversations/${conversationId}/disappearing`, { durationSeconds });
-      setConversationList((prev) => prev.map((conversation) => (conversation.id === conversationId ? { ...conversation, disappearingDurationSeconds: response.data.disappearingDurationSeconds } : conversation)));
-      setActiveConversation((prev) => (prev?.id === conversationId ? { ...prev, disappearingDurationSeconds: response.data.disappearingDurationSeconds } : prev));
-    } catch {
-      alert('Kaybolan mesaj modu güncellenemedi.');
-    }
+    const { data } = await api.put(`/conversations/${conversationId}/disappearing`, { durationSeconds });
+    const update = (chat: Conversation) => chat.id === conversationId ? { ...chat, disappearingDurationSeconds: data.disappearingDurationSeconds } : chat;
+    setConversationList((prev) => prev.map(update));
+    setGroupsList((prev) => prev.map(update));
+    setActiveConversation((prev) => prev && update(prev));
   };
 
   const getCallTitle = (conversationId: string, fallback?: string | null) => {
@@ -929,6 +928,7 @@ export default function App() {
           newMessage={newMessage}
           setNewMessage={setNewMessage}
           mesajGonder={mesajGonder}
+          firstUnreadMessageId={firstUnreadMessageId}
           messagesEndRef={messagesEndRef}
           openGroupSettings={openGroupSettings}
           onDeleteConversationHistory={handleDeleteConversationHistory}

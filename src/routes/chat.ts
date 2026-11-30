@@ -558,6 +558,11 @@ router.get('/unread-counts', async (req: CustomRequest, res: Response): Promise<
   }
 });
 
+router.post('/messages/lifetimes', validateRequest({ body: chatSchemas.messageLifetimes }), async (req: CustomRequest, res: Response) => {
+  const userId = getUserId(req);
+  return res.set('Cache-Control', 'no-store').json({ userId, messages: await messageService.getMessageLifetimes(userId, req.body.ids) });
+});
+
 /** GET /api/v1/messages/search -> Mesaj Geçmişinde Arama Yapma */
 router.get('/messages/search', validateRequest({ query: chatSchemas.searchQuery }), async (req: CustomRequest, res: Response): Promise<any> => {
   try {

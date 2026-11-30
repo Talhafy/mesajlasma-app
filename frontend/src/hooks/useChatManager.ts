@@ -8,13 +8,14 @@
  * okunmamış mesaj rozetlerini (`unreadCounts`) ve canlı soket mesaj/yazıyor olaylarını yönetir.
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from 'react';
 import type { Conversation, Message, User } from '../types/chat';
 import { isReadOnlyGroup } from '../types/chat';
 import type { TypedSocket } from '../types/socket';
 import { api } from '../api/httpClient';
+import { stillVisible, useExpiryClock } from './useExpiryClock';
 import { unwrapItems, type PaginatedResponse } from '../api/pagination';
-import { clearLocalConversationHistory, deleteGroupHistory, deleteLocalHistoryMessage, isVaultUnlocked, readGroupHistory, saveGroupHistory } from '../crypto/vault';
+import { clearLocalConversationHistory, deleteGroupHistory, deleteLocalHistoryMessage, isVaultUnlocked, readGroupHistory, saveGroupHistory, sweepVaultExpiry } from '../crypto/vault';
 import { cacheGroupAttachment } from '../crypto/fileCrypto';
 import { receiveAccountHistoryCopies, type SyncedHistoryCopy } from '../crypto/accountHistory';
 import { isPendingMessageDecryption, mergeMessage } from '../components/ChatArea/chatTimeline';
@@ -70,9 +71,51 @@ export function useChatManager({
   const [conversationList, setConversationList] = useState<Conversation[]>([]);
   const [selectedUser, setSelectedUser] = useState<User | null>(null);
   const [activeConversation, setActiveConversation] = useState<Conversation | null>(null);
-  const [messages, setMessages] = useState<Message[]>([]);
+  const [messageList, setMessages] = useState<Message[]>([]);
+  const [readReceipts, setReadReceipts] = useState<{ conversationId: string; readers: Record<string, number> } | null>(null);
+  // A receipt may arrive while the corresponding message is still being decrypted or loaded.
+  const messages = useMemo(() => {
+    if (!readReceipts || readReceipts.conversationId !== activeConversation?.id) return messageList;
+    const cursors = Object.entries(readReceipts.readers);
+    return messageList.map((message) => {
+      if (message.conversationId !== readReceipts.conversationId || !message.createdAt) return message;
+      const sentAt = Date.parse(message.createdAt);
+      const readers = cursors.filter(([reader, through]) => reader !== message.senderId && sentAt <= through &&
+        !message.readByIds?.includes(reader)).map(([reader]) => reader);
+      return readers.length ? { ...message, readByIds: [...(message.readByIds ?? []), ...readers] } : message;
+    });
+  }, [activeConversation?.id, messageList, readReceipts]);
+  const refreshExpiredPreview = useEffectEvent(() => {
+    if (currentUser?.id) void fetchConversations(currentUser.id);
+  });
+  const now = useExpiryClock([...messages, ...messages.map((msg) => msg.replyTo), ...conversationList.map((chat) => chat.lastMessage)]);
+  useEffect(() => {
+    if (messages.some((msg) => !stillVisible(msg, now) || (msg.replyTo && !stillVisible(msg.replyTo, now)))) {
+      setMessages((items) => items.filter((msg) => stillVisible(msg, now)).map((msg) =>
+        msg.replyTo && !stillVisible(msg.replyTo, now) ? { ...msg, replyTo: undefined, replyToId: undefined } : msg));
+    }
+    if (conversationList.some((chat) => chat.lastMessage && !stillVisible(chat.lastMessage, now))) {
+      setConversationList((items) => items.map((chat) => chat.lastMessage && !stillVisible(chat.lastMessage, now)
+        ? { ...chat, lastMessage: null } : chat));
+      refreshExpiredPreview();
+    }
+  }, [now, messages, conversationList]);
+  useEffect(() => {
+    const userId = currentUser?.id;
+    if (!userId) return;
+    const sweep = () => { if (isVaultUnlocked(userId)) void sweepVaultExpiry(userId).catch(() => undefined); };
+    sweep();
+    window.addEventListener('online', sweep);
+    window.addEventListener('message-vault-unlocked', sweep);
+    return () => {
+      window.removeEventListener('online', sweep);
+      window.removeEventListener('message-vault-unlocked', sweep);
+    };
+  }, [currentUser?.id]);
   const [newMessage, setNewMessage] = useState('');
   const [unreadCounts, setUnreadCounts] = useState<Record<string, number>>({});
+  const unreadCountsRef = useRef(unreadCounts);
+  const [firstUnreadMessageId, setFirstUnreadMessageId] = useState<string | null>(null);
 
   const [hasMore, setHasMore] = useState(true);
   const [hasNewer, setHasNewer] = useState(false);
@@ -95,6 +138,7 @@ export function useChatManager({
   const autoScrollRef = useRef(true);
   const sessionGenerationRef = useRef(0);
   const chatSelectionRef = useRef(0);
+  const lastReadRequestRef = useRef<{ conversationId: string; userId: string; through: number } | null>(null);
   const directoryRequestRef = useRef(0);
   const conversationListRequestRef = useRef(0);
   const appliedConversationListRequestRef = useRef(0);
@@ -118,6 +162,54 @@ export function useChatManager({
   useEffect(() => { groupsListRef.current = groupsList; }, [groupsList]);
   useEffect(() => { usersListRef.current = usersList; }, [usersList]);
   useEffect(() => { conversationListRef.current = conversationList; }, [conversationList]);
+  useEffect(() => { unreadCountsRef.current = unreadCounts; }, [unreadCounts]);
+
+  useEffect(() => {
+    const conversation = activeConversation;
+    const userId = currentUser?.id;
+    if (!userId || !conversation || isReadOnlyGroup(conversation)) return;
+
+    let lastReadable: Message | undefined;
+    let through = -Infinity;
+    for (const message of messageList) {
+      if (message.conversationId !== conversation.id || message.senderId === userId || !message.createdAt ||
+          message.isPriorMembershipMessage || message.isLocalGroupHistory || deletedMessagesRef.current.has(message.id) ||
+          !stillVisible(message) || isPendingMessageDecryption(message)) continue;
+      const sentAt = Date.parse(message.createdAt);
+      if (sentAt > through) {
+        through = sentAt;
+        lastReadable = message;
+      }
+    }
+    if (!lastReadable) return;
+
+    const previous = lastReadRequestRef.current;
+    if (previous?.conversationId === conversation.id && previous.userId === userId && previous.through >= through) return;
+    const request = { conversationId: conversation.id, userId, through };
+    lastReadRequestRef.current = request;
+    const generation = sessionGenerationRef.current;
+    void api.post(`/conversations/${conversation.id}/read`, {
+      lastReadMessageId: lastReadable.id,
+      ...(conversation.isGroup ? {} : { emitReceipt: currentUser.readReceiptsOn !== false })
+    }).then(() => {
+      if (sessionGenerationRef.current !== generation || activeConversationRef.current?.id !== conversation.id ||
+          lastReadRequestRef.current !== request || hasNewerRef.current) return;
+      const unreadKey = conversation.isGroup ? conversation.id : conversation.otherUser?.id ?? conversation.id;
+      setUnreadCounts((counts) => counts[unreadKey] || counts[conversation.id]
+        ? { ...counts, [unreadKey]: 0, [conversation.id]: 0 } : counts);
+    }).catch(() => {
+      if (lastReadRequestRef.current === request) lastReadRequestRef.current = previous;
+    });
+  }, [activeConversation, currentUser, messageList]);
+
+  const activeRoomId = isReadOnlyGroup(activeConversation) ? undefined : activeConversation?.id;
+  useEffect(() => {
+    if (!socket || !activeRoomId) return;
+    const join = () => { socket.emit('odaya_katil', activeRoomId); };
+    socket.on('connect', join);
+    if (socket.connected) join();
+    return () => { socket.off('connect', join); };
+  }, [socket, activeRoomId]);
 
   useEffect(() => {
     if (groupsList.length === 0) return;
@@ -135,6 +227,7 @@ export function useChatManager({
     archiveAttemptsRef.current.clear();
     forgottenConversationsRef.current.clear();
     historyCutoffs.current.clear();
+    lastReadRequestRef.current = null;
     hasNewerRef.current = false;
     setHasNewer(false);
     setMessageFocus(null);
@@ -158,7 +251,9 @@ export function useChatManager({
     setSelectedUser(null);
     setActiveConversation(null);
     setMessages([]);
+    setReadReceipts(null);
     setNewMessage('');
+    setFirstUnreadMessageId(null);
     setUnreadCounts({});
     setHasMore(true);
     setIsLoadingMore(false);
@@ -371,6 +466,7 @@ export function useChatManager({
       hasNewerRef.current = false;
       setHasNewer(false);
       setMessageFocus(null);
+      setFirstUnreadMessageId(null);
       setHasMore(false);
       setIsLoadingMore(false);
     }
@@ -426,7 +522,7 @@ export function useChatManager({
       const merged = await Promise.all(
         rawItems.map(async (item) => {
           const conversation = applyKnownCutoff(item);
-          const { lastMessage } = conversation;
+          const lastMessage = conversation.lastMessage && stillVisible(conversation.lastMessage) ? conversation.lastMessage : null;
           const decryptedLastMessage =
             lastMessage && userId
               ? await decryptIncomingMessage(userId, lastMessage, !isReadOnlyGroup(conversation)).catch(() => lastMessage)
@@ -471,6 +567,12 @@ export function useChatManager({
     }
   };
 
+  const markUnreadBoundary = (items: Message[], unread: number, userId: string) => {
+    const incoming = items.filter((message) => message.senderId !== userId && !message.isPriorMembershipMessage &&
+      !message.isDeletedForEveryone && !message.content.startsWith('[SYSTEM_'));
+    setFirstUnreadMessageId(unread > 0 ? incoming.slice(-unread)[0]?.id ?? null : null);
+  };
+
   const updateMessageWindow = (conversationId: string, targetId: string | undefined, data?: PaginatedResponse<Message> | Message[]) => {
     hasNewerRef.current = !Array.isArray(data) && Boolean(data?.hasNewer);
     setHasNewer(hasNewerRef.current);
@@ -484,13 +586,16 @@ export function useChatManager({
     const isCurrent = () => sessionGeneration === sessionGenerationRef.current && selection === chatSelectionRef.current;
     const liveUser = usersListRef.current.find((user) => user.id === targetUser.id);
     const chatUser = liveUser ? { ...targetUser, ...liveUser } : targetUser;
+    const unread = unreadCountsRef.current[chatUser.id] || 0;
     setSelectedUser(chatUser);
     setMessageFocus(null);
+    setFirstUnreadMessageId(null);
     setHasMore(true);
     setIsLoadingMore(false);
     try {
       const res = await api.post('/conversations/direct', { targetUserId: chatUser.id });
       if (!isCurrent()) return;
+      if (activeConversationRef.current?.id !== res.data.id) setMessages([]);
       activeConversationRef.current = { ...res.data, otherUser: chatUser };
       setActiveConversation({ ...res.data, otherUser: chatUser });
       const msgs = await api.get<PaginatedResponse<Message> | Message[]>(`/conversations/${res.data.id}/messages`,
@@ -506,15 +611,9 @@ export function useChatManager({
       );
       if (!isCurrent()) return;
       updateMessageWindow(res.data.id, targetId, msgs.data);
+      if (!targetId) markUnreadBoundary(decryptedMsgs, unread, userId);
       setMessages(decryptedMsgs);
       setHasMore(Array.isArray(msgs.data) ? decryptedMsgs.length > 0 : Boolean(msgs.data.nextCursor));
-
-      if (currentUser) {
-        await api.post(`/conversations/${res.data.id}/read`, { emitReceipt: currentUser.readReceiptsOn !== false });
-        if (!isCurrent()) return;
-        setUnreadCounts((prev) => ({ ...prev, [chatUser.id]: 0, [res.data.id]: 0 }));
-      }
-      if (socket) socket.emit('odaya_katil', res.data.id);
     } catch {
       if (!isCurrent()) return;
       alert(targetId ? 'Mesaj bu sohbet geçmişinde bulunamadı.' : 'Kullanıcı silinmiş veya sohbet yüklenemedi.');
@@ -530,8 +629,10 @@ export function useChatManager({
     const isCurrent = () => sessionGeneration === sessionGenerationRef.current && selection === chatSelectionRef.current &&
       activeConversationRef.current?.id === group.id;
     const readOnly = isReadOnlyGroup(group);
+    const unread = unreadCountsRef.current[group.id] || 0;
     setSelectedUser(null);
     setMessageFocus(null);
+    setFirstUnreadMessageId(null);
     setHasMore(!readOnly);
     setIsLoadingMore(false);
     setMessages([]);
@@ -559,17 +660,9 @@ export function useChatManager({
       const decryptedMsgs = await decryptMessageList(userId, unwrapItems(data));
       if (!isCurrent() || isReadOnlyGroup(activeConversationRef.current)) return;
       updateMessageWindow(group.id, targetId, data);
+      if (!targetId) markUnreadBoundary(decryptedMsgs, unread, userId);
       setMessages([...legacy, ...decryptedMsgs].filter((message) => !deletedMessagesRef.current.has(message.id)));
       setHasMore(Array.isArray(data) ? decryptedMsgs.length > 0 : Boolean(data.nextCursor));
-
-      const lastVisibleMessage = decryptedMsgs.findLast((message) => !message.isPriorMembershipMessage &&
-        !isPendingMessageDecryption(message) && !deletedMessagesRef.current.has(message.id));
-      if (lastVisibleMessage) {
-        void api.post(`/conversations/${group.id}/read`, { lastReadMessageId: lastVisibleMessage.id }).then(() => {
-          if (sessionGeneration === sessionGenerationRef.current) setUnreadCounts((prev) => ({ ...prev, [group.id]: 0 }));
-        }).catch(() => undefined);
-      }
-      if (socket) socket.emit('odaya_katil', group.id);
     } catch {
       if (!isCurrent()) return;
       alert(targetId ? 'Mesaj bu grup geçmişinde bulunamadı.' : 'Grup sohbeti yüklenemedi.');
@@ -637,7 +730,7 @@ export function useChatManager({
     let conversationRefresh: ReturnType<typeof setTimeout> | undefined;
 
     const handleYeniMesaj = async (gelenMesaj: Message) => {
-      if (sessionGeneration !== sessionGenerationRef.current) return;
+      if (sessionGeneration !== sessionGenerationRef.current || !stillVisible(gelenMesaj)) return;
       if (processedMessagesRef.current.has(gelenMesaj.id)) return;
       const cutoff = historyCutoffs.current.get(gelenMesaj.conversationId);
       if (cutoff && (!gelenMesaj.createdAt || gelenMesaj.createdAt <= cutoff)) return;
@@ -647,7 +740,7 @@ export function useChatManager({
       const hydrated = currentUserRef.current
         ? await decryptIncomingMessage(currentUserRef.current.id, gelenMesaj)
         : gelenMesaj;
-      if (sessionGeneration !== sessionGenerationRef.current) return;
+      if (sessionGeneration !== sessionGenerationRef.current || !stillVisible(hydrated)) return;
       const latestCutoff = historyCutoffs.current.get(gelenMesaj.conversationId);
       if (latestCutoff && (!gelenMesaj.createdAt || gelenMesaj.createdAt <= latestCutoff)) return;
       if (forgottenConversationsRef.current.has(gelenMesaj.conversationId) || deletedMessagesRef.current.has(gelenMesaj.id)) return;
@@ -662,15 +755,6 @@ export function useChatManager({
       if (currentConv && hydrated.conversationId === currentConv.id) {
         if (isReadOnlyGroup(currentConv)) return;
         if (!hasNewerRef.current) setMessages((prev) => mergeMessage(prev, hydrated));
-        if (currentConv.isGroup) {
-          if (hydrated.senderId !== currentUserRef.current?.id && !isPendingMessageDecryption(hydrated)) {
-            void api.post(`/conversations/${currentConv.id}/read`, { lastReadMessageId: hydrated.id }).catch(() => undefined);
-          }
-        } else if (currentUserRef.current && hydrated.senderId !== currentUserRef.current.id && !isPendingMessageDecryption(hydrated)) {
-          void api.post(`/conversations/${currentConv.id}/read`, {
-            emitReceipt: currentUserRef.current.readReceiptsOn !== false
-          }).catch(() => undefined);
-        }
       } else {
         setUnreadCounts((prev) => ({
           ...prev,
@@ -705,12 +789,13 @@ export function useChatManager({
     const handleMessagesRead = (payload: { conversationId: string; readByUserId: string; readThroughAt: string }) => {
       if (sessionGeneration !== sessionGenerationRef.current) return;
       if (activeConversationRef.current?.id !== payload.conversationId) return;
-      const readThroughAt = Date.parse(payload.readThroughAt);
-      setMessages((previous) => previous.map((message) => {
-        if (message.conversationId !== payload.conversationId || !message.createdAt || !(Date.parse(message.createdAt) <= readThroughAt)) return message;
-        if (message.senderId === payload.readByUserId || message.readByIds?.includes(payload.readByUserId)) return message;
-        return { ...message, readByIds: [...(message.readByIds || []), payload.readByUserId] };
-      }));
+      const through = Date.parse(payload.readThroughAt);
+      if (!Number.isFinite(through)) return;
+      setReadReceipts((previous) => {
+        const readers = previous?.conversationId === payload.conversationId ? previous.readers : {};
+        if ((readers[payload.readByUserId] ?? -Infinity) >= through) return previous;
+        return { conversationId: payload.conversationId, readers: { ...readers, [payload.readByUserId]: through } };
+      });
     };
 
     const handleMessageUpdated = async (updatedMessage: Message) => {
@@ -937,6 +1022,13 @@ export function useChatManager({
       }
     };
 
+    const updateTimer = ({ conversationId, disappearingDurationSeconds }: { conversationId: string; disappearingDurationSeconds: number | null }) => {
+      const update = (chat: Conversation) => chat.id === conversationId ? { ...chat, disappearingDurationSeconds } : chat;
+      setActiveConversation((chat) => chat && update(chat));
+      setConversationList((list) => list.map(update));
+      setGroupsList((list) => list.map(update));
+    };
+    socket.on('sohbet_ayarlari_guncellendi', updateTimer);
     socket.on('connect', refreshDirectory);
     socket.on('connect', syncPersonalHistoryCutoffs);
     socket.on('user_directory_changed', refreshDirectory);
@@ -964,6 +1056,7 @@ export function useChatManager({
 
     return () => {
       if (conversationRefresh) clearTimeout(conversationRefresh);
+      socket.off('sohbet_ayarlari_guncellendi', updateTimer);
       socket.off('connect', refreshDirectory);
       socket.off('connect', syncPersonalHistoryCutoffs);
       socket.off('user_directory_changed', refreshDirectory);
@@ -991,6 +1084,7 @@ export function useChatManager({
     usersList,
     groupsList,
     conversationList,
+    firstUnreadMessageId,
     selectedUser,
     activeConversation,
     messages,

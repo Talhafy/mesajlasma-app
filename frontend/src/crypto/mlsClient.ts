@@ -90,6 +90,7 @@ import {
   savePendingMlsCommit,
   readQueuedMlsDelivery,
   removeQueuedMlsDelivery,
+  finishQueuedMlsDelivery,
   listQueuedMlsDeliveries,
   type MlsDeliveryFields,
   type StoredMlsDelivery,
@@ -1435,7 +1436,7 @@ const deliverQueued = async (userId: string, item: StoredMlsDelivery) => {
     if (isMissingRecipientVault(error)) await removeQueuedMlsDelivery(userId, item.conversationId, item.clientId);
     throw error;
   }
-  await removeQueuedMlsDelivery(userId, item.conversationId, item.clientId);
+  await finishQueuedMlsDelivery(userId, item, response.data);
   return response;
 };
 
@@ -1526,6 +1527,7 @@ const decryptMlsIncomingMessage = async (
   if (!message.protocolVersion || message.protocolVersion === 0) {
     if (userId && message.id && message.content && !message.content.startsWith('[SYSTEM_')) {
       if (isVaultUnlocked(userId)) await cacheDecryptedMessage(userId, {
+        expiresAt: message.expiresAt ?? null,
         id: message.id,
         conversationId: message.conversationId,
         senderId: message.senderId,
@@ -1555,6 +1557,9 @@ const decryptMlsIncomingMessage = async (
         cached.senderId === message.senderId && cached.senderDeviceId === message.senderDeviceId &&
         (matchesLegacyHistory || (cached.ciphertext === message.ciphertext &&
           cached.isEdit === Boolean(message.editedAt) && (cached.isEdit || cached.clientId === message.clientId)))) {
+      if (cached.expiresAt === undefined && message.expiresAt !== undefined) {
+        await cacheDecryptedMessage(userId, { ...cached, expiresAt: message.expiresAt });
+      }
       return {
         ...message,
         content: cached.content,
@@ -1585,6 +1590,7 @@ const decryptMlsIncomingMessage = async (
       const parsedMeta = selfSentCached.encryptedFileMetadata || null;
       if (message.id) {
         await cacheDecryptedMessage(userId, {
+          expiresAt: message.expiresAt ?? null,
           id: message.id,
           conversationId: message.conversationId,
           senderId: message.senderId,
@@ -1671,6 +1677,7 @@ const decryptMlsIncomingMessage = async (
         tsMlsStatesByEpoch: { ...state.tsMlsStatesByEpoch, [targetEpoch]: serializeTsMlsClientState(newState) }
       } : buildStoredStateFromTsMls(message.conversationId, state, newState);
       await saveConversationMlsState(userId, nextStored, { received: {
+        expiresAt: message.expiresAt ?? null,
         id: message.id,
         conversationId: message.conversationId,
         senderId: leaf.userId,
@@ -1722,6 +1729,7 @@ const decryptMlsIncomingMessage = async (
 };
 
 export const decryptIncomingMessage = async (userId: string, message: Message, allowServerSync = true): Promise<Message> => {
+  if (message?.expiresAt && !(Date.parse(message.expiresAt) > Date.now())) return pendingDecryption(message);
   if (!message?.protocolVersion || !message.ciphertext || message.isDeletedForEveryone) {
     return decryptMlsIncomingMessage(userId, message, allowServerSync);
   }
@@ -1735,6 +1743,7 @@ export const decryptIncomingMessage = async (userId: string, message: Message, a
   if (restored) {
     const metadata = restored.encryptedFileMetadata;
     await cacheDecryptedMessage(userId, {
+      expiresAt: message.expiresAt ?? null,
       id: message.id, conversationId: message.conversationId, senderId: message.senderId, senderUsername: message.sender?.username,
       createdAt: message.createdAt ?? new Date().toISOString(), protocolVersion: message.protocolVersion, epoch: message.epoch ?? 1,
       senderDeviceId: message.senderDeviceId, ciphertext: message.ciphertext, clientId: message.clientId, isEdit: Boolean(message.editedAt),
@@ -1750,7 +1759,7 @@ export const decryptIncomingMessage = async (userId: string, message: Message, a
 
   const decrypted = localMls ?? await decryptMlsIncomingMessage(userId, message, allowServerSync);
   const delivery = message.historyDelivery;
-  if (!decrypted.decryptionPending && !(delivery?.vaultOnly && (delivery.key || delivery.keys?.[userId]))) {
+  if (!decrypted.decryptionPending && !message.expiresAt && !(delivery?.vaultOnly && (delivery.key || delivery.keys?.[userId]))) {
     queueAccountHistoryMessage(userId, {
       senderId: decrypted.senderId, senderDeviceId: decrypted.senderDeviceId,
       id: decrypted.id, conversationId: decrypted.conversationId, ciphertext: message.ciphertext, content: decrypted.content,

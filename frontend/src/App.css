@@ -4,6 +4,12 @@
 :root {
   --primary-color: #f97316;
   --primary-hover: #ea580c;
+  --action-bg: #c2410c;
+  --action-hover: #9a3412;
+  --outgoing-bg: #ffedd5;
+  --outgoing-text: #3b1c10;
+  --focus-color: #9a3412;
+  --read-tick: #075985;
   --primary-light: #ffedd5;
   --primary-glow: rgba(249, 115, 22, 0.12);
   --text-color: #111b21;
@@ -14,6 +20,10 @@
 }
 
 body.dark-theme {
+  --outgoing-bg: #6c2d16;
+  --outgoing-text: #fff7ed;
+  --focus-color: #fdba74;
+  --read-tick: #7dd3fc;
   --text-color: #e9edef;
   --icon-color: #aebac1;
   --border-color: #313d45;

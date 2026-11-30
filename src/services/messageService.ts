@@ -32,6 +32,7 @@ const visibleMessageWhere = () => ({
 /** Yanıt önizlemesinin metin yanında medya türünü ve E2EE zarfını da koruması için ortak seçim. */
 const replyToSelect = {
   id: true,
+  expiresAt: true,
   content: true,
   protocolVersion: true,
   epoch: true,
@@ -78,10 +79,13 @@ const getActiveMessageWindows = (userId: string) => (
 
 /** Mesaja aktif erişim yetkisi olup olmadığını denetler */
 const requireActiveMessageAccess = async (
-  message: { conversationId: string; createdAt: Date },
+  message: { conversationId: string; createdAt: Date; expiresAt: Date | null },
   userId: string,
   errorMessage: string
 ) => {
+  if (message.expiresAt && message.expiresAt.getTime() <= Date.now()) {
+    throw AppError.notFound('MESSAGE_NOT_FOUND', 'Mesaj bulunamadı.');
+  }
   const membership = await requireActiveParticipant(
     message.conversationId,
     userId,
@@ -165,6 +169,7 @@ export type MessageWithReads = Prisma.MessageGetPayload<{
  * Mesajı imzalı dosya URL'leri ile zenginleştirir ve okundu listesine göndericiyi dahil eder.
  */
 type MessageWithAccountHistory = MessageWithReads & {
+  replyTo?: { expiresAt: Date | null } | null;
   accountHistory?: { version: string; iv: string; payload: string }[];
 };
 
@@ -185,6 +190,7 @@ export const serializeMessage = async (msg: MessageWithAccountHistory, cursorRea
 
   return {
     ...rest,
+    ...(rest.replyTo?.expiresAt && rest.replyTo.expiresAt.getTime() <= Date.now() && { replyTo: null, replyToId: null }),
     historyDelivery: historyDeliveryFor(historyDelivery, viewerId),
     accountHistoryCopy: version ? accountHistory?.find((copy) => copy.version === version) : undefined,
     readByIds,
@@ -324,6 +330,7 @@ export const sendMessage = async (
       where: {
         id: String(replyToId),
         conversationId,
+        ...visibleMessageWhere(),
         createdAt: { gte: membership.joinedAt }
       },
       select: { id: true }
@@ -354,10 +361,7 @@ export const sendMessage = async (
         isForwarded: isForwarded || false,
         fileKey: resolvedFileKey,
         fileType: fileType || null,
-        fileName: resolvedFileKey ? 'encrypted.enc' : null,
-        expiresAt: conversation.disappearingDurationSeconds
-          ? new Date(Date.now() + conversation.disappearingDurationSeconds * 1000)
-          : null
+        fileName: resolvedFileKey ? 'encrypted.enc' : null
     };
     const createdMessage = await prisma.$transaction(async (tx) => {
       const lockedMembers = await tx.$queryRaw<{ userId: string; joinedAt: Date; historyClearedAt: Date | null }[]>`
@@ -368,8 +372,8 @@ export const sendMessage = async (
       if (!activeMembers.some((member) => member.userId === senderId)) {
         throw AppError.forbidden('CONVERSATION_FORBIDDEN', 'Bu sohbete mesaj gönderme yetkiniz yok.');
       }
-      const [current] = await tx.$queryRaw<{ mlsCurrentEpoch: number; isDeleted: boolean }[]>`
-        SELECT "mlsCurrentEpoch", "isDeleted" FROM "Conversation" WHERE "id" = ${conversationId} FOR SHARE
+      const [current] = await tx.$queryRaw<{ mlsCurrentEpoch: number; isDeleted: boolean; disappearingDurationSeconds: number | null }[]>`
+        SELECT "mlsCurrentEpoch", "isDeleted", "disappearingDurationSeconds" FROM "Conversation" WHERE "id" = ${conversationId} FOR SHARE
       `;
       if (!current || current.isDeleted || current.mlsCurrentEpoch !== epoch) {
         throw AppError.conflict('MLS_EPOCH_MISMATCH', 'Mesaj göndermeden önce MLS dönemini eşitleyin.');
@@ -382,7 +386,8 @@ export const sendMessage = async (
       if (attachInTransaction && resolvedFileKey) await attachOwnedAsset(resolvedFileKey, senderId, tx);
       const createdAt = new Date(lockedMembers.reduce((time, member) =>
         Math.max(time, (member.historyClearedAt?.getTime() ?? 0) + 1), Date.now()));
-      return tx.message.create({ data: { ...data, createdAt, historyDelivery: { ...recovery, vaultOnly: true } } });
+      const expiresAt = current.disappearingDurationSeconds ? new Date(createdAt.getTime() + current.disappearingDurationSeconds * 1000) : null;
+      return tx.message.create({ data: { ...data, createdAt, expiresAt, historyDelivery: { ...recovery, vaultOnly: true } } });
     });
 
     savedMessage = await prisma.message.findUnique({
@@ -479,7 +484,7 @@ export const fetchMessages = async (conversationId: string, userId: string, curs
   const descending = [{ createdAt: 'desc' }, { id: 'desc' }] as const;
   const include = {
       sender: { select: { username: true } },
-      replyTo: { select: { ...replyToSelect, conversationId: true, createdAt: true, expiresAt: true, deletions: { where: { userId }, select: { userId: true } } } },
+      replyTo: { select: { ...replyToSelect, conversationId: true, createdAt: true, deletions: { where: { userId }, select: { userId: true } } } },
       accountHistory: selectAccountHistory(userId),
       reads: { select: { userId: true } },
       stars: { select: { userId: true } },
@@ -533,10 +538,17 @@ export const fetchMessages = async (conversationId: string, userId: string, curs
     ...(participant.historyClearedAt && { historyClearedAt: participant.historyClearedAt.toISOString() }) };
 };
 
-/**
- * MESAJ ARAMA (pg_trgm GIN Index)
- * PostgreSQL Trigram indeksi kullanarak mesaj içeriklerinde hızlı arama yapar.
- */
+export const getMessageLifetimes = (userId: string, ids: string[]) => prisma.$queryRaw<{ id: string; expiresAt: Date | null }[]>`
+  SELECT m.id, m."expiresAt" FROM "Message" m
+  JOIN "Participant" p ON p."conversationId" = m."conversationId" AND p."userId" = ${userId}
+  WHERE m.id IN (${Prisma.join(ids)}) AND (p."isActive" OR p."leftAt" IS NOT NULL)
+    AND NOT m."isDeletedForEveryone" AND (m."expiresAt" IS NULL OR m."expiresAt" > NOW())
+    AND (p."historyClearedAt" IS NULL OR m."createdAt" > p."historyClearedAt")
+    AND NOT EXISTS (SELECT 1 FROM "MessageDeletion" d WHERE d."messageId" = m.id AND d."userId" = p."userId")
+    AND ((m."createdAt" >= p."joinedAt" AND (p."leftAt" IS NULL OR m."createdAt" <= p."leftAt"))
+      OR EXISTS (SELECT 1 FROM "ParticipantHistoryPeriod" h WHERE h."participantId" = p.id AND m."createdAt" BETWEEN h."joinedAt" AND h."leftAt"))
+`;
+
 export const searchMessages = async (userId: string, searchTerm: string) => {
   const term = searchTerm.trim();
   // pg_trgm GIN indexi ILIKE '%term%' sorgusunu büyük Message tablosunda full scan olmadan çalıştırır.
@@ -747,7 +759,7 @@ export const fetchConversationMedia = async (conversationId: string, userId: str
   const mediaMessages = signedRecords.filter((message) => Boolean(message.fileKey));
   const linkItems = signedRecords.flatMap((message) => {
     const urls = message.content?.match(/https?:\/\/[^\s]+/g) || [];
-    return urls.map((url: string) => ({ messageId: message.id, url, createdAt: message.createdAt }));
+    return urls.map((url: string) => ({ messageId: message.id, url, createdAt: message.createdAt, expiresAt: message.expiresAt }));
   });
 
   return { mediaMessages, linkItems };

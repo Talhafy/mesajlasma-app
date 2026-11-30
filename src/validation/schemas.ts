@@ -170,13 +170,14 @@ export const chatSchemas = {
   }).strict(),
   groupParams: z.object({ id: uuid }),
   conversationIdParams: z.object({ id: uuid }),
+  messageLifetimes: z.object({ ids: z.array(uuid).min(1).max(100) }).strict(),
   disappearingMode: z.object({
-    // Kaybolan mesaj süresi sabit seçeneklerle (1sa, 24sa, 7gün veya kapalı) sınırlıdır.
     durationSeconds: z.union([
       z.literal(0),
       z.literal(3600),
       z.literal(86400),
-      z.literal(604800)
+      z.literal(604800),
+      z.literal(7776000)
     ]).nullable()
   }).strict(),
   groupMemberParams: z.object({ id: uuid, userId: uuid }),

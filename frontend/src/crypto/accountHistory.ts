@@ -130,7 +130,7 @@ const activateHistory = async (userId: string, raw: Uint8Array, privateKey: Uint
     .then(([uploaded, messages]) => {
       if (sessions.get(userId) !== session) return;
       for (const [id, version] of uploaded) if (!session.uploaded.has(id)) session.uploaded.set(id, version);
-      for (const message of messages) if (!session.pending.has(message.id)) queueAccountHistoryMessage(userId, message);
+      for (const message of messages) if (!message.expiresAt && !session.pending.has(message.id)) queueAccountHistoryMessage(userId, message);
     }).catch(() => undefined);
 };
 

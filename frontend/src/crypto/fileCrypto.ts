@@ -159,13 +159,14 @@ export const encryptAttachmentFile = async (
  */
 export const decryptAttachmentToBlobUrl = async (
   fileUrl: string,
-  metadataInput: string | EncryptedFileMetadata
+  metadataInput: string | EncryptedFileMetadata,
+  cache = true
 ): Promise<string> => {
   const metadata: EncryptedFileMetadata =
     typeof metadataInput === 'string' ? JSON.parse(metadataInput) : metadataInput;
 
   const cacheKey = `${metadata.sha256Hex}:${metadata.originalFileName}`;
-  const cached = decryptedObjectUrlCache.get(cacheKey);
+  const cached = cache && decryptedObjectUrlCache.get(cacheKey);
   if (cached) return cached;
 
   const response = await fetch(fileUrl);
@@ -179,7 +180,7 @@ export const decryptAttachmentToBlobUrl = async (
     type: metadata.mimeType || 'application/octet-stream'
   });
   const objectUrl = URL.createObjectURL(blob);
-  decryptedObjectUrlCache.set(cacheKey, objectUrl);
+  if (cache) decryptedObjectUrlCache.set(cacheKey, objectUrl);
   return objectUrl;
 };
 
@@ -191,14 +192,14 @@ export const cacheGroupAttachment = async (userId: string, message: Message, sig
   const bytes = new Uint8Array(await response.arrayBuffer());
   try {
     signal.throwIfAborted();
-    await saveGroupAttachment(userId, conversationId, fileKey, bytes, response.headers.get('content-type') || '');
+    await saveGroupAttachment(userId, conversationId, fileKey, bytes, response.headers.get('content-type') || '', message.expiresAt);
   } finally {
     bytes.fill(0);
   }
 };
 
 export const openGroupAttachment = async (userId: string, message: Message): Promise<string | null> => {
-  if (!message.fileKey) return null;
+  if (!message.fileKey || (message.expiresAt && !(Date.parse(message.expiresAt) > Date.now()))) return null;
   const cached = await readGroupAttachment(userId, message.conversationId, message.fileKey);
   if (!cached) return null;
   const bytes = base64ToBytes(cached.bytes);

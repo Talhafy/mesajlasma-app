@@ -16,6 +16,7 @@
 import { useState, useRef, useEffect, useLayoutEffect } from 'react';
 import { createPortal } from 'react-dom';
 import type { User, Conversation, Message } from '../../../types/chat';
+import { TimerIcon } from './DisappearingSettings';
 import { getMessagePreview, hasReadReceipt, isDeletedForEveryoneMessage, isVideoMessage } from '../chatTimeline';
 import { decryptAttachmentToBlobUrl, openGroupAttachment } from '../../../crypto/fileCrypto';
 
@@ -44,8 +45,9 @@ interface MessageBubbleProps {
   toggleSelectMessage: (msgId: string) => void;
   handleSelectMessage: (msgId: string) => void;
   highlightSequence?: number;
+  firstUnread: boolean;
   setAvatarProfileUser: (user: User) => void;
-  setLightboxImageUrl: (url: string | null) => void;
+  setLightboxImageUrl: (url: string | null, expiresAt?: string | null) => void;
   isDarkMode: boolean;
   textColor: string;
   iconColor: string;
@@ -258,7 +260,7 @@ function DocumentMessageCard({
  */
 export default function MessageBubble({
   item, currentUser, activeConversation, groupMembers, usersList,
-  isSelectMode, selectedMessageIds, toggleSelectMessage, handleSelectMessage, highlightSequence,
+  isSelectMode, selectedMessageIds, toggleSelectMessage, handleSelectMessage, highlightSequence, firstUnread,
   setAvatarProfileUser, setLightboxImageUrl, isDarkMode: _isDarkMode, textColor, iconColor,
   borderColor, inputBg, panelBg, handleReply, handleForward, handleStar, handlePin,
   handleDeleteForMe, handleDeleteForEveryone, handleEditMessage, setMessageInfo, selectedUser: _selectedUser
@@ -285,10 +287,10 @@ export default function MessageBubble({
     let cancelled = false;
     let localUrl: string | null = null;
     const source = local ? openGroupAttachment(currentUser.id, targetMsg) :
-      decryptAttachmentToBlobUrl(targetMsg.fileUrl!, targetMsg.encryptedFileMetadata!);
+      decryptAttachmentToBlobUrl(targetMsg.fileUrl!, targetMsg.encryptedFileMetadata!, !targetMsg.expiresAt);
     void source
       .then((blobUrl) => {
-        if (local) {
+        if (local || targetMsg.expiresAt) {
           if (cancelled && blobUrl) URL.revokeObjectURL(blobUrl);
           else localUrl = blobUrl;
         }
@@ -451,6 +453,8 @@ export default function MessageBubble({
   };
 
   return (
+    <>
+    {firstUnread && <div className="message-unread-divider">Yeni mesajlar</div>}
     <div
       id={`msg-${msg.id}`}
       data-message-id={msg.id}
@@ -529,7 +533,7 @@ export default function MessageBubble({
                   className="message-image-attachment"
                   src={displayFileUrl}
                   alt={msg.fileName || 'Paylaşılan görsel'}
-                  onClick={() => setLightboxImageUrl(displayFileUrl || null)}
+                  onClick={() => setLightboxImageUrl(displayFileUrl || null, msg.expiresAt)}
                 />
               ) : isVideoAttachment ? (
                 <video
@@ -568,6 +572,8 @@ export default function MessageBubble({
           {visibleContent && <span className="message-text-content">{visibleContent}</span>}
           <span className={`message-inline-meta ${displayFileUrl || (!visibleContent && !isDeletedForEveryone) ? 'message-inline-meta-stacked' : ''}`}>
             {!isDeletedForEveryone && msg.starredByIds?.includes(currentUser.id) && <span aria-label="Yıldızlı mesaj">★</span>}
+            {msg.expiresAt && <span role="img" className="message-expiry-icon" aria-label="Süreli mesaj"
+              title={`Kaybolma zamanı: ${new Date(msg.expiresAt).toLocaleString('tr-TR')}`}><TimerIcon /></span>}
             <span>{msg.createdAt ? new Date(msg.createdAt).toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' }) : ''}</span>
             {isMe && msg.isOffline && <span title="Gönderim bekliyor" aria-label="Gönderim bekliyor">◷</span>}
             {isMe && !msg.isOffline && (
@@ -636,5 +642,6 @@ export default function MessageBubble({
         document.body
       )}
     </div>
+    </>
   );
 }
