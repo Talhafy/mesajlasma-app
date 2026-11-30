@@ -232,6 +232,27 @@ body.dark-theme .message-bubble-deleted {
   font-weight: 600;
 }
 
+.message-delivery-failure {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 5px;
+  font-size: 12px;
+}
+
+.message-delivery-failure button {
+  padding: 4px 6px;
+  border: 1px solid currentColor;
+  border-radius: 6px;
+  color: inherit;
+  background: transparent;
+  cursor: pointer;
+  font: inherit;
+}
+
+.message-pending-file { display: block; font-size: 13px; overflow-wrap: anywhere; }
+
 .message-attachment {
   max-width: 100%;
 }

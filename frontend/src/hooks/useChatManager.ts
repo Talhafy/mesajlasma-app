@@ -112,7 +112,12 @@ export function useChatManager({
       window.removeEventListener('message-vault-unlocked', sweep);
     };
   }, [currentUser?.id]);
-  const [newMessage, setNewMessage] = useState('');
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const draftConversationId = activeConversation?.id;
+  const newMessage = draftConversationId ? drafts[draftConversationId] ?? '' : '';
+  const setNewMessage = (draft: string) => {
+    if (draftConversationId) setDrafts((previous) => ({ ...previous, [draftConversationId]: draft }));
+  };
   const [unreadCounts, setUnreadCounts] = useState<Record<string, number>>({});
   const unreadCountsRef = useRef(unreadCounts);
   const [firstUnreadMessageId, setFirstUnreadMessageId] = useState<string | null>(null);
@@ -252,7 +257,7 @@ export function useChatManager({
     setActiveConversation(null);
     setMessages([]);
     setReadReceipts(null);
-    setNewMessage('');
+    setDrafts({});
     setFirstUnreadMessageId(null);
     setUnreadCounts({});
     setHasMore(true);

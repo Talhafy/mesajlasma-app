@@ -125,6 +125,20 @@ vi.mock('../crypto/mlsClient', () => ({
   ensureDeviceRegistered: vi.fn()
 }));
 
+it('keeps each draft linked to its conversation across switches', () => {
+  const { result } = renderChat();
+  const direct = { id: 'direct', isGroup: false } satisfies Conversation;
+  act(() => result.current.setActiveConversation(direct));
+  act(() => result.current.setNewMessage('Birebir taslak'));
+  act(() => result.current.setActiveConversation(group));
+  expect(result.current.newMessage).toBe('');
+  act(() => result.current.setNewMessage('Grup taslağı'));
+  act(() => result.current.setActiveConversation(direct));
+  expect(result.current.newMessage).toBe('Birebir taslak');
+  act(() => result.current.setActiveConversation(group));
+  expect(result.current.newMessage).toBe('Grup taslağı');
+});
+
 const user = { id: 'me', username: 'Ben' };
 const otherUser = { id: 'other', username: 'Diğer' };
 const group = { id: 'group', isGroup: true, isActive: false, leftAt: '2026-11-20T13:00:00Z' } satisfies Conversation;

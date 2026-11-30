@@ -106,10 +106,15 @@ export const attachOwnedAsset = async (
  */
 export const cloneAssetForOwner = async (input: {
   sourceFileKey: string;
-  sourceAsset: { mimeType: string; sizeBytes: number; checksum: string };
+  sourceAsset: { mimeType: string; sizeBytes: number; checksum: string; status: UploadedAssetStatus; expiresAt: Date | null };
   ownerId: string;
   originalName: string;
 }) => {
+  const { status, expiresAt } = input.sourceAsset;
+  if ((status !== UploadedAssetStatus.ATTACHED && status !== UploadedAssetStatus.READY) ||
+      (expiresAt && expiresAt <= new Date())) {
+    throw AppError.badRequest('ASSET_EXPIRED_OR_REJECTED', 'İletilecek dosya kullanılamıyor.');
+  }
   const copiedFileKey = await copyPrivateFile(input.sourceFileKey, input.originalName);
   try {
     await registerUploadedAsset({
@@ -117,7 +122,8 @@ export const cloneAssetForOwner = async (input: {
       ownerId: input.ownerId,
       mimeType: input.sourceAsset.mimeType,
       sizeBytes: input.sourceAsset.sizeBytes,
-      checksum: input.sourceAsset.checksum
+      checksum: input.sourceAsset.checksum,
+      status: UploadedAssetStatus.READY
     });
     return copiedFileKey;
   } catch (error) {
@@ -128,19 +134,23 @@ export const cloneAssetForOwner = async (input: {
 
 /**
  * HİÇBİR MESAJA BAĞLANMAMIŞ VEYA SÜRESİ DOLMUŞ YETİM DOSYALARI TEMİZLEME
- * `READY` durumunda kalıp mesaja bağlanmadan süresi dolan dosyaları R2 ve DB'den siler.
+ * Karantinada veya hazır durumda kalıp bağlanmadan süresi dolan dosyaları siler.
  */
 export const removeExpiredUnattachedAssets = async () => {
   const now = new Date();
+  const expired: Prisma.UploadedAssetWhereInput = {
+    status: { in: [UploadedAssetStatus.QUARANTINE, UploadedAssetStatus.READY] },
+    expiresAt: { lte: now }
+  };
   const candidates = await prisma.uploadedAsset.findMany({
-    where: { status: UploadedAssetStatus.READY, expiresAt: { lte: now } },
+    where: expired,
     take: 100,
     orderBy: { expiresAt: 'asc' }
   });
 
   for (const asset of candidates) {
     const claimed = await prisma.uploadedAsset.updateMany({
-      where: { id: asset.id, status: UploadedAssetStatus.READY, expiresAt: { lte: now } },
+      where: { id: asset.id, ...expired },
       data: { status: UploadedAssetStatus.REJECTED }
     });
     if (claimed.count !== 1) continue;

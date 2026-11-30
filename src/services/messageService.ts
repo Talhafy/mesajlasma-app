@@ -97,20 +97,12 @@ const requireActiveMessageAccess = async (
   return membership;
 };
 
-/** Mesaja eklenecek dosya varlığını çözümler veya iletilen mesaj için klonlar */
-const resolveMessageAsset = async (input: {
-  fileKey?: string | null;
+/** Erişilebilir bir mesajdaki eki iletmek için kopyalar. */
+const copyForwardedAttachment = async (input: {
+  fileKey: string;
   fileName?: string | null;
-  isForwarded?: boolean;
   senderId: string;
 }) => {
-  if (!input.fileKey) return null;
-
-  if (!input.isForwarded) {
-    await attachOwnedAsset(input.fileKey, input.senderId);
-    return input.fileKey;
-  }
-
   const sourceMessage = await prisma.message.findFirst({
     where: { fileKey: input.fileKey, ...visibleMessageWhere() },
     include: {
@@ -131,18 +123,16 @@ const resolveMessageAsset = async (input: {
   }
 
   const sourceAsset = await prisma.uploadedAsset.findUnique({ where: { fileKey: input.fileKey } });
-  if (!sourceAsset || sourceAsset.status === 'REJECTED') {
+  if (!sourceAsset) {
     throw AppError.badRequest('ASSET_EXPIRED_OR_REJECTED', 'İletilecek dosya kullanılamıyor.');
   }
 
-  const copiedFileKey = await cloneAssetForOwner({
+  return cloneAssetForOwner({
     sourceFileKey: input.fileKey,
     sourceAsset,
     ownerId: input.senderId,
     originalName: input.fileName || sourceMessage.fileName || input.fileKey
   });
-  await attachOwnedAsset(copiedFileKey, input.senderId);
-  return copiedFileKey;
 };
 
 export type MessageWithReads = Prisma.MessageGetPayload<{
@@ -342,8 +332,9 @@ export const sendMessage = async (
   let recovery = await verifyHistoryDelivery(historyDelivery, conversationId, senderId, clientId,
     ciphertext, senderDevice.signaturePublicKey, activeMembers.map((member) => member.userId));
 
-  const attachInTransaction = Boolean(fileKey && !isForwarded);
-  const resolvedFileKey = attachInTransaction ? fileKey ?? null : await resolveMessageAsset({ fileKey, fileName, isForwarded, senderId });
+  const resolvedFileKey = fileKey && isForwarded
+    ? await copyForwardedAttachment({ fileKey, fileName, senderId })
+    : fileKey ?? null;
 
   let savedMessage;
   try {
@@ -383,11 +374,13 @@ export const sendMessage = async (
         throw AppError.conflict('HISTORY_RECIPIENTS_CHANGED', 'Şifreli geçmiş alıcıları değişti.');
       }
       recovery = { ...recovery, keys: Object.fromEntries(recipients.map(({ userId }) => [userId, historyDelivery.keys[userId]])), deviceKeys: {} };
-      if (attachInTransaction && resolvedFileKey) await attachOwnedAsset(resolvedFileKey, senderId, tx);
       const createdAt = new Date(lockedMembers.reduce((time, member) =>
         Math.max(time, (member.historyClearedAt?.getTime() ?? 0) + 1), Date.now()));
+      // Let the unique clientId reject retries before claiming an already attached file.
       const expiresAt = current.disappearingDurationSeconds ? new Date(createdAt.getTime() + current.disappearingDurationSeconds * 1000) : null;
-      return tx.message.create({ data: { ...data, createdAt, expiresAt, historyDelivery: { ...recovery, vaultOnly: true } } });
+      const message = await tx.message.create({ data: { ...data, createdAt, expiresAt, historyDelivery: { ...recovery, vaultOnly: true } } });
+      if (resolvedFileKey) await attachOwnedAsset(resolvedFileKey, senderId, tx);
+      return message;
     });
 
     savedMessage = await prisma.message.findUnique({
@@ -405,7 +398,6 @@ export const sendMessage = async (
   } catch (error) {
     // Idempotency (clientId unique key çakışması) kontrolü
     if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
-      if (resolvedFileKey && !attachInTransaction) await deleteFileIfUnreferenced(resolvedFileKey);
       const existingMessage = await prisma.message.findUnique({
         where: { senderId_clientId: { senderId, clientId } },
         include: {
@@ -417,14 +409,13 @@ export const sendMessage = async (
           deletions: { select: { userId: true } }
         }
       });
-      if (!existingMessage) throw error;
+      if (!existingMessage || existingMessage.conversationId !== conversationId) throw error;
       if (!(existingMessage.historyDelivery as { vaultOnly?: boolean } | null)?.vaultOnly) {
         throw AppError.conflict('HISTORY_VAULT_REQUIRED', 'Önceki gönderimin kasa kopyası bulunamadı.');
       }
       const serialized = await serializeMessage(existingMessage, [], senderId);
       return conversation.isGroup ? withGroupRecipients(serialized, activeMembers) : serialized;
     }
-    if (resolvedFileKey && !attachInTransaction) await deleteFileIfUnreferenced(resolvedFileKey);
     throw error;
   }
 

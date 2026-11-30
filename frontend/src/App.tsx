@@ -48,14 +48,10 @@ import { accountVaultMode, approveDeviceWithAccountVault, prepareAccountHistoryP
   rememberAccountVault, resumeAccountVault, syncAccountHistoryBeforeLogout, unlockAccountVault } from './crypto/accountHistory';
 import { mergeMessage } from './components/ChatArea/chatTimeline';
 import {
-  decryptIncomingMessage,
   decryptMessageList,
-  encryptOutgoingMessage,
-  deliverMlsMessage,
   ensureDeviceRegistered,
   registerDeviceForAccountVault,
   getTsMlsCiphersuite,
-  messageDeliveryError,
   startAutomaticHistoryRepair,
   retryQueuedMlsMessages,
   rotateConversationEpoch
@@ -492,51 +488,15 @@ export default function App() {
     profileChannelRef.current?.postMessage(null);
   };
 
-  const mesajGonder = async (replyToId?: string, payloadOverride?: { fileKey?: string; fileType?: 'image' | 'video' | 'audio' | 'document'; fileName?: string }) => {
-    const contentToSend = newMessage.trim();
-    if (!contentToSend && !payloadOverride?.fileKey) return;
-    if (!activeConversation) return;
-
-    const currentConvId = activeConversation.id;
-    const clientId = crypto.randomUUID();
-
-    try {
-      const participantIds = activeConversation.isGroup
-        ? groupMembers.filter((m) => m.isActive !== false).map((m) => m.id)
-        : [currentUser?.id, selectedUser?.id || activeConversation.otherUser?.id].filter(
-            (id): id is string => Boolean(id)
-          );
-
-      const mlsEnvelope =
-        currentUser?.id
-          ? await encryptOutgoingMessage(
-              currentUser.id,
-              currentConvId,
-              participantIds,
-              contentToSend, undefined, { clientId, delivery: { fileKey: payloadOverride?.fileKey, fileType: payloadOverride?.fileType, replyToId } }
-            )
-          : null;
-
-      if (!mlsEnvelope) {
-        alert('Uçtan uca şifreleme (MLS) anahtarı doğrulanamadı; güvenliğiniz için mesaj düz metin olarak gönderilmedi.');
-        return;
-      }
-
-      const res = await deliverMlsMessage(currentUser!.id, currentConvId, clientId);
-      const hydrated = currentUser?.id
-        ? await decryptIncomingMessage(currentUser.id, res.data)
-        : res.data;
-      if (paginationConversationRef.current?.id === currentConvId && !hasNewer) {
-        autoScrollRef.current = true;
-        setMessages((prev) => mergeMessage(prev, hydrated));
-      }
-      if (paginationConversationRef.current?.id === currentConvId) {
-        setNewMessage((draft) => draft === newMessage ? '' : draft);
-      }
-      if (!socket?.connected) void fetchConversations();
-    } catch (error) {
-      alert(messageDeliveryError(error, 'Mesaj gönderilemedi.'));
+  const onMessageDelivered = (message: Message) => {
+    if (sessionUserIdRef.current !== message.senderId) return;
+    const conversation = paginationConversationRef.current;
+    if (conversation?.id === message.conversationId && !hasNewer && !isReadOnlyGroup(conversation) &&
+        (!conversation.historyClearedAt || (message.createdAt && message.createdAt > conversation.historyClearedAt))) {
+      autoScrollRef.current = true;
+      setMessages((previous) => mergeMessage(previous, message));
     }
+    if (!socket?.connected) void fetchConversations();
   };
 
   const loadMoreMessages = async () => {
@@ -927,7 +887,7 @@ export default function App() {
           setMessages={setMessages}
           newMessage={newMessage}
           setNewMessage={setNewMessage}
-          mesajGonder={mesajGonder}
+          onMessageDelivered={onMessageDelivered}
           firstUnreadMessageId={firstUnreadMessageId}
           messagesEndRef={messagesEndRef}
           openGroupSettings={openGroupSettings}

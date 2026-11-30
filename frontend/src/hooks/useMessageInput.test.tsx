@@ -43,9 +43,9 @@ describe('useMessageInput Hook Testleri', () => {
   });
 
   /**
-   * Test 2: Aktif sohbet ID'si değiştiğinde yanıtlanan mesaj, zamanlama ve taslak metin durumlarının temizlendiğini doğrular.
+   * Test 2: Aktif sohbet değiştiğinde yanıt temizlenir ve sohbetin taslağı korunur.
    */
-  it('Sohbet değiştiğinde (conversationId) yanıtlama, zamanlama ve metin durumlarını temizlemeli', () => {
+  it('Sohbet değişince yanıtı temizler ve yeni sohbetin taslağını korur', () => {
     const onTyping = vi.fn();
     const setMessage = vi.fn();
     
@@ -64,8 +64,7 @@ describe('useMessageInput Hook Testleri', () => {
     // Sohbet ID'sini 'conversation-2' olarak güncelle (Rerender)
     rerender({ conversationId: 'conversation-2' });
 
-    // Tüm girdilerin ve durumların sıfırlandığı doğrulanır
-    expect(setMessage).toHaveBeenCalledWith('');
+    expect(setMessage).not.toHaveBeenCalled();
     expect(result.current.replyingTo).toBeNull();
   });
 

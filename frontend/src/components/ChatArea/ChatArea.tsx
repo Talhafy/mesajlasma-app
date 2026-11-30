@@ -27,6 +27,7 @@ import './ChatArea.css';
 import { useFileAttachment } from '../../hooks/useFileAttachment';
 import { useVoiceRecorder } from '../../hooks/useVoiceRecorder';
 import { useMessageInput } from '../../hooks/useMessageInput';
+import { useMessageOutbox } from '../../hooks/useMessageOutbox';
 import {
   decryptIncomingMessage,
   decryptMessageList,
@@ -34,7 +35,6 @@ import {
   deliverMlsMessage,
   encryptOutgoingMessage
 } from '../../crypto/mlsClient';
-import { encryptAttachmentFile } from '../../crypto/fileCrypto';
 import { getLocalConversationMedia, searchLocalMessages, type EncryptedFileMetadata } from '../../crypto/vault';
 import { useConfirm } from '../../context/useConfirm';
 import MessageSearchSnippet from '../UI/MessageSearchSnippet';
@@ -64,7 +64,7 @@ interface ChatAreaProps {
   setMessages: Dispatch<SetStateAction<Message[]>>;
   newMessage: string;
   setNewMessage: (val: string) => void;
-  mesajGonder: (replyToId?: string) => Promise<void>;
+  onMessageDelivered: (message: Message) => void;
   firstUnreadMessageId: string | null;
   messagesEndRef: RefObject<HTMLDivElement | null>;
   openGroupSettings: () => void;
@@ -105,14 +105,14 @@ const formatSeconds = (totalSeconds: number) => {
 
 export default function ChatArea({
   currentUser, activeConversation, selectedUser, messages, newMessage: newMessageProp,
-  setMessages, setNewMessage: setNewMessageProp, mesajGonder, firstUnreadMessageId, messagesEndRef, openGroupSettings, closeChat, isDarkMode,
+  setMessages, setNewMessage: setNewMessageProp, onMessageDelivered, firstUnreadMessageId, messagesEndRef, openGroupSettings, closeChat, isDarkMode,
   onDeleteConversationHistory, onDeleteMessageForMe, onClearPersonalHistory, messageFocus, onFocusMessage, hasNewer,
   usersList, groupMembers, loadMoreMessages, hasMore, isLoadingMore, typingUsername, recordingUsername, onTyping, onVoiceRecording,
   onToggleConversationPin, onToggleConversationArchive, onToggleConversationMute, onSetDisappearingMode,
   onStartCall, socketConnectionStatus, onStartDirectChat, onStartCallWithUser
 }: ChatAreaProps) {
   const confirm = useConfirm();
-  const sendInFlightRef = useRef(false);
+  const { enqueue, retry, pending, uploads } = useMessageOutbox(currentUser, socketConnectionStatus === 'connected', onMessageDelivered);
 
   // ARAMA VE MENÜ DURUMLARI
   const [isSearchOpen, setIsSearchOpen] = useState(false);
@@ -143,6 +143,7 @@ export default function ChatArea({
   const [pinnedIndex, setPinnedIndex] = useState(0);
   const [messageHighlight, setMessageHighlight] = useState<{ id: string; sequence: number } | null>(null);
   const [editingMessage, setEditingMessage] = useState<Message | null>(null);
+  const [editText, setEditText] = useState('');
 
   // ZAMANLAMA VE BEKLEYEN MESAJ DURUMLARI
 
@@ -152,9 +153,6 @@ export default function ChatArea({
   const [isLoadingChat, setIsLoadingChat] = useState(false);
   const [lightbox, setLightbox] = useState<{ url: string; expiresAt?: string | null } | null>(null);
   const setLightboxImageUrl = (url: string | null, expiresAt?: string | null) => setLightbox(url ? { url, expiresAt } : null);
-  
-  // OFFLINE MODE: GEÇİCİ MESAJ KUYRUĞU
-  const [offlineQueue, setOfflineQueue] = useState<Message[]>([]);
   
   // CUSTOM HOOKS
   const {
@@ -181,8 +179,9 @@ export default function ChatArea({
   });
 
   // DOSYA YÜKLEME DURUMLARI
-  const [isUploading, setIsUploading] = useState(false);
-  const [uploadProgress, setUploadProgress] = useState(0);
+  const uploadingMessage = pending.find((message) => message.conversationId === activeConversation?.id &&
+    message.clientId && message.clientId in uploads);
+  const uploadProgress = uploadingMessage?.clientId ? uploads[uploadingMessage.clientId] : 0;
   const {
     fileAccept, fileInputRef, filePreview, selectedFile,
     cancelFile, handleFileUpload, handlePaste, openFilePicker, selectFile
@@ -238,37 +237,6 @@ export default function ChatArea({
     setIsLoadingChat(false);
   }, [messages]);
 
-  // Çevrimdışı gönderilen mesajları otomatik yeniden deneme (Auto-retry on reconnect - N5: E2EE + sonsuz döngü koruması)
-  useEffect(() => {
-    if (socketConnectionStatus === 'connected' && offlineQueue.length > 0) {
-      const retryQueue = async () => {
-        const toSend = [...offlineQueue];
-        setOfflineQueue([]); // Kuyruğu sıfırla ki mükerrer deneme olmasın
-        
-        for (const msg of toSend) {
-          try {
-            const mlsEnvelope = await encryptOutgoingMessage(
-              currentUser.id,
-              msg.conversationId,
-              getActiveParticipantIds(),
-              msg.content, undefined, { clientId: msg.id.replace('offline-', ''), delivery: { replyToId: msg.replyToId } }
-            );
-            if (!mlsEnvelope) {
-              continue;
-            }
-            await deliverMlsMessage(currentUser.id, msg.conversationId, mlsEnvelope.clientId);
-          } catch (err: any) {
-            // Yalnızca ağ bağlantısı kopuksa (HTTP yanıtı yoksa) kuyruğa geri ekle; 4xx hatalarında sonsuz döngüye girme!
-            if (!err?.response) {
-              setOfflineQueue((prev) => [...prev, msg]);
-            }
-          }
-        }
-      };
-      void retryQueue();
-    }
-  }, [socketConnectionStatus, offlineQueue, currentUser.id]);
-
   useEffect(() => {
     const partner = selectedUser || activeConversation?.otherUser;
     setIsBlockedLocally(!!partner?.isBlocked);
@@ -286,13 +254,6 @@ export default function ChatArea({
   const iconColor = isDarkMode ? '#aebac1' : '#54656f';
   const borderColor = isDarkMode ? '#313d45' : '#d1d7db';
   const inputBg = isDarkMode ? '#2a3942' : '#ffffff';
-
-  const uploadConfig = {
-    headers: { 'Content-Type': 'multipart/form-data' },
-    onUploadProgress: (event: { loaded: number; total?: number }) => {
-      setUploadProgress(event.total ? Math.round((event.loaded * 100) / event.total) : 0);
-    }
-  };
 
   const getActiveParticipantIds = useCallback((): string[] => {
     if (activeConversation?.isGroup) {
@@ -455,89 +416,21 @@ export default function ChatArea({
     }
   };
 
-  const performSend = async () => {
-    if (!newMessage.trim() && !selectedFile) return;
-    onTyping(false);
-
-    // OFFLINE OUTBOX QUEUE TRIGGER
-    if (socketConnectionStatus !== 'connected') {
-      if (selectedFile) {
-        alert("İnternet bağlantısı yokken dosya gönderilemez.");
-        return;
-      }
-      const tempMessage: Message = {
-        id: `offline-${crypto.randomUUID()}`,
-        conversationId: activeConversation?.id || '',
-        senderId: currentUser.id,
-        sender: currentUser,
-        content: newMessage,
-        createdAt: new Date().toISOString(),
-        isOffline: true,
-        replyToId: replyingTo?.id || undefined,
-        replyTo: replyingTo || undefined
-      };
-      setOfflineQueue(prev => [...prev, tempMessage]);
-      clearMessageInput();
-      return;
-    }
-
-    if (selectedFile) {
-        setIsUploading(true);
-
-        try {
-          const { encryptedFile, metadata } = await encryptAttachmentFile(selectedFile);
-          const formData = new FormData();
-          formData.append('file', encryptedFile);
-
-          const uploadRes = await api.post('/upload', formData, uploadConfig);
-          const { fileKey } = uploadRes.data;
-          const fileType = selectedFile.type.startsWith('image/')
-            ? 'image'
-            : selectedFile.type.startsWith('video/')
-              ? 'video'
-              : selectedFile.type.startsWith('audio/')
-                ? 'audio'
-                : uploadRes.data.fileType;
-
-          const mlsEnvelope = activeConversation?.id
-            ? await encryptOutgoingMessage(
-                currentUser.id,
-                activeConversation.id,
-                getActiveParticipantIds(),
-                newMessage,
-                metadata, { delivery: { fileKey, fileType, replyToId: replyingTo?.id } }
-              )
-            : null;
-
-          if (!mlsEnvelope) {
-            alert("Uçtan uca şifreleme (MLS) anahtarı doğrulanamadı; güvenliğiniz için dosya ve mesaj şifresiz gönderilmedi.");
-            return;
-          }
-
-          await deliverMlsMessage(currentUser.id, activeConversation!.id, mlsEnvelope.clientId);
-
-          clearMessageInput();
-          cancelFile();
-        } catch (error) {
-          alert(messageDeliveryError(error, 'Dosya gönderilemedi.'));
-        } finally {
-          setIsUploading(false);
-          setUploadProgress(0);
-        }
-      }
-      else {
-        await mesajGonder(replyingTo?.id);
-      }
-  };
-
-  const handleSend = async () => {
-    if (sendInFlightRef.current) return;
-    sendInFlightRef.current = true;
-    try {
-      await performSend();
-    } finally {
-      sendInFlightRef.current = false;
-    }
+  const handleSend = () => {
+    if (!activeConversation || isReadOnlyHistory || isBlockedLocally || (!newMessage.trim() && !selectedFile)) return;
+    const mime = selectedFile?.type ?? '';
+    enqueue({
+      conversationId: activeConversation.id,
+      participants: getActiveParticipantIds(),
+      content: newMessage.trim(),
+      replyTo: replyingTo ?? undefined,
+      file: selectedFile ?? undefined,
+      fileType: selectedFile ? mime.startsWith('image/') ? 'image' : mime.startsWith('video/') ? 'video' :
+        mime.startsWith('audio/') ? 'audio' : 'document' : undefined
+    });
+    clearMessageInput();
+    cancelFile();
+    if (!hasNewer) requestAnimationFrame(() => messagesEndRef.current?.scrollIntoView({ block: 'end' }));
   };
 
   const handleReply = (msg: Message) => {
@@ -725,36 +618,14 @@ export default function ChatArea({
 
   const uploadVoiceMessage = async (audioBlob: Blob, durationSeconds: number) => {
     if (!activeConversation?.id || audioBlob.size === 0) return;
-    setIsUploading(true);
-    try {
-      const rawFile = new File([audioBlob], `voice-${Date.now()}.webm`, { type: audioBlob.type || 'audio/webm' });
-      const { encryptedFile, metadata } = await encryptAttachmentFile(rawFile);
-      const formData = new FormData();
-      formData.append('file', encryptedFile);
-      const uploadRes = await api.post('/upload', formData, uploadConfig);
-
-      const formattedDuration = formatSeconds(durationSeconds);
-      const contentText = `Sesli mesaj (${formattedDuration})`;
-
-      const mlsEnvelope = await encryptOutgoingMessage(
-        currentUser.id,
-        activeConversation.id,
-        getActiveParticipantIds(),
-        contentText,
-        metadata, { delivery: { fileKey: uploadRes.data.fileKey, fileType: 'audio' } }
-      );
-      if (!mlsEnvelope) {
-        alert('Uçtan uca şifreleme (MLS) anahtarı doğrulanamadı; sesli mesaj gönderilmedi.');
-        return;
-      }
-
-      await deliverMlsMessage(currentUser.id, activeConversation.id, mlsEnvelope.clientId);
-    } catch (error) {
-      alert(messageDeliveryError(error, 'Sesli mesaj gönderilemedi.'));
-    } finally {
-      setIsUploading(false);
-      setUploadProgress(0);
-    }
+    enqueue({
+      conversationId: activeConversation.id,
+      participants: getActiveParticipantIds(),
+      content: `Sesli mesaj (${formatSeconds(durationSeconds)})`,
+      file: new File([audioBlob], `voice-${Date.now()}.webm`, { type: audioBlob.type || 'audio/webm' }),
+      fileType: 'audio'
+    });
+    if (!hasNewer) requestAnimationFrame(() => messagesEndRef.current?.scrollIntoView({ block: 'end' }));
   };
 
   const toggleVoiceRecordingWrapper = () => {
@@ -776,16 +647,15 @@ export default function ChatArea({
   const handleEditMessage = async (message: Message) => {
     setReplyingTo(null);
     setEditingMessage(message);
-    setNewMessage(message.content || '');
+    setEditText(message.content || '');
   };
 
   const handleSaveMessageEdit = async () => {
     if (!editingMessage) return;
-    const content = newMessage.trim();
+    const content = editText.trim();
     if (!content) return;
     if (content === editingMessage.content) {
       setEditingMessage(null);
-      setNewMessage('');
       return;
     }
     try {
@@ -805,7 +675,6 @@ export default function ChatArea({
         message.id === editingMessage.id ? { ...message, ...hydrated } : message
       )));
       setEditingMessage(null);
-      setNewMessage('');
     } catch (error) { alert(messageDeliveryError(error, 'Mesaj düzenlenemedi.')); }
   };
 
@@ -876,7 +745,7 @@ export default function ChatArea({
     ...conversationStarredMessages, replyingTo, editingMessage, messageInfo, lightbox, ...forwardMessages]);
   useEffect(() => {
     if (replyingTo && !stillVisible(replyingTo, now)) setReplyingTo(null);
-    if (editingMessage && !stillVisible(editingMessage, now)) setEditingMessage(null);
+    if (editingMessage && !stillVisible(editingMessage, now)) { setEditingMessage(null); setEditText(''); }
     if (messageInfo && !stillVisible(messageInfo, now)) setMessageInfo(null);
     if (lightbox && !stillVisible(lightbox, now)) setLightbox(null);
     if (forwardMessages.some((msg) => !stillVisible(msg, now))) setForwardMessages(forwardMessages.filter((msg) => stillVisible(msg, now)));
@@ -902,8 +771,10 @@ export default function ChatArea({
     }
   }
 
-  const conversationOfflineMessages = offlineQueue.filter(m => m.conversationId === activeConversation?.id);
-  const combinedMessages = [...displayedMessages, ...conversationOfflineMessages];
+  const receivedClientIds = new Set(messages.map((message) => message.clientId));
+  const conversationPendingMessages = pending.filter((message) => message.conversationId === activeConversation?.id &&
+    !receivedClientIds.has(message.clientId));
+  const combinedMessages = [...displayedMessages, ...conversationPendingMessages];
 
   const pinnedMessages = displayedMessages.filter(m => m.isPinned);
   const mediaMessages = mediaPanelData.mediaMessages.filter((msg) => stillVisible(msg, now));
@@ -1109,6 +980,7 @@ export default function ChatArea({
                 <MessageBubble
                   key={item.id}
                   firstUnread={item.id === firstUnreadMessageId}
+                  onRetryDelivery={(clientId) => void retry(clientId)}
                   item={item}
                   currentUser={currentUser}
                   activeConversation={activeConversation}
@@ -1244,7 +1116,7 @@ export default function ChatArea({
           isBlockedLocally={isBlockedLocally}
           chatPartner={chatPartner}
           isDarkMode={isDarkMode}
-          isUploading={isUploading}
+          isUploading={Boolean(uploadingMessage)}
           uploadProgress={uploadProgress}
           replyingTo={replyingTo}
           setReplyingTo={setReplyingTo}
@@ -1265,8 +1137,8 @@ export default function ChatArea({
           fileInputRef={fileInputRef}
           fileAccept={fileAccept}
           handleFileUpload={handleFileUpload}
-          newMessage={newMessage}
-          setNewMessage={setNewMessage}
+          newMessage={editingMessage ? editText : newMessage}
+          setNewMessage={editingMessage ? setEditText : setNewMessage}
           handleSend={handleSend}
           handleBlockToggle={handleBlockToggle}
           panelBg={panelBg}

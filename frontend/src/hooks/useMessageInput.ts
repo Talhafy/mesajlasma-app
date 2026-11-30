@@ -26,20 +26,20 @@ export function useMessageInput({ onTyping, conversationId, newMessageProp, setN
   /** 3 saniyelik "yazıyor..." pasifleşme zamanlayıcısının (timer) referansı */
   const typingTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   /** En güncel callback fonksiyonlarını tutan referans */
-  const callbacksRef = useRef({ onTyping, setNewMessageProp });
+  const callbacksRef = useRef(onTyping);
 
   // Callback referanslarını günceller
   useEffect(() => {
-    callbacksRef.current = { onTyping, setNewMessageProp };
-  }, [onTyping, setNewMessageProp]);
+    callbacksRef.current = onTyping;
+  }, [onTyping]);
 
-  // Aktif sohbet (conversationId) değiştiğinde mesaj girişi ve yanıt durumunu sıfırlar
+  // Taslak konuşmaya aittir. Sohbet değişince yalnızca geçici yanıt ve yazma durumunu temizle.
   useEffect(() => {
-    callbacksRef.current.setNewMessageProp('');
     setReplyingTo(null);
     if (typingTimeoutRef.current) {
       clearTimeout(typingTimeoutRef.current);
-      callbacksRef.current.onTyping(false);
+      typingTimeoutRef.current = null;
+      callbacksRef.current(false);
     }
   }, [conversationId]);
 

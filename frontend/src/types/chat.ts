@@ -22,7 +22,8 @@ export interface Message {
   fileName?: string;
   editedAt?: string;
   expiresAt?: string;
-  isOffline?: boolean;
+  deliveryStatus?: 'queued' | 'sending' | 'failed';
+  deliveryError?: string;
   // MLS (RFC 9420) E2EE alanları
   protocolVersion?: number;
   epoch?: number | null;

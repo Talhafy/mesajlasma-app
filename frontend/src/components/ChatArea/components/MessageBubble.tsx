@@ -46,6 +46,7 @@ interface MessageBubbleProps {
   handleSelectMessage: (msgId: string) => void;
   highlightSequence?: number;
   firstUnread: boolean;
+  onRetryDelivery: (clientId: string) => void;
   setAvatarProfileUser: (user: User) => void;
   setLightboxImageUrl: (url: string | null, expiresAt?: string | null) => void;
   isDarkMode: boolean;
@@ -260,7 +261,7 @@ function DocumentMessageCard({
  */
 export default function MessageBubble({
   item, currentUser, activeConversation, groupMembers, usersList,
-  isSelectMode, selectedMessageIds, toggleSelectMessage, handleSelectMessage, highlightSequence, firstUnread,
+  isSelectMode, selectedMessageIds, toggleSelectMessage, handleSelectMessage, highlightSequence, firstUnread, onRetryDelivery,
   setAvatarProfileUser, setLightboxImageUrl, isDarkMode: _isDarkMode, textColor, iconColor,
   borderColor, inputBg, panelBg, handleReply, handleForward, handleStar, handlePin,
   handleDeleteForMe, handleDeleteForEveryone, handleEditMessage, setMessageInfo, selectedUser: _selectedUser
@@ -459,7 +460,7 @@ export default function MessageBubble({
       id={`msg-${msg.id}`}
       data-message-id={msg.id}
       className={`message-row ${isMe ? 'mine' : 'other'}`}
-      onClick={() => isSelectMode && !isReadOnlyHistory && toggleSelectMessage(msg.id)}
+      onClick={() => isSelectMode && !isReadOnlyHistory && !msg.deliveryStatus && toggleSelectMessage(msg.id)}
       style={{
         display: 'flex',
         margin: '6px 0',
@@ -472,7 +473,7 @@ export default function MessageBubble({
       }}
     >
       {/* SEÇİM MODUNDA CHECKBOX */}
-      {isSelectMode && !isReadOnlyHistory && (
+      {isSelectMode && !isReadOnlyHistory && !msg.deliveryStatus && (
         <input
           type="checkbox"
           checked={isSelected}
@@ -570,22 +571,33 @@ export default function MessageBubble({
             </span>
           )}
           {visibleContent && <span className="message-text-content">{visibleContent}</span>}
+          {msg.deliveryStatus && msg.fileName && msg.fileType !== 'audio' && <span className="message-pending-file">{msg.fileName}</span>}
           <span className={`message-inline-meta ${displayFileUrl || (!visibleContent && !isDeletedForEveryone) ? 'message-inline-meta-stacked' : ''}`}>
             {!isDeletedForEveryone && msg.starredByIds?.includes(currentUser.id) && <span aria-label="Yıldızlı mesaj">★</span>}
             {msg.expiresAt && <span role="img" className="message-expiry-icon" aria-label="Süreli mesaj"
               title={`Kaybolma zamanı: ${new Date(msg.expiresAt).toLocaleString('tr-TR')}`}><TimerIcon /></span>}
             <span>{msg.createdAt ? new Date(msg.createdAt).toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' }) : ''}</span>
-            {isMe && msg.isOffline && <span title="Gönderim bekliyor" aria-label="Gönderim bekliyor">◷</span>}
-            {isMe && !msg.isOffline && (
+            {isMe && (msg.deliveryStatus === 'queued' || msg.deliveryStatus === 'sending') && (
+              <span role="status" title={msg.deliveryStatus === 'queued' ? 'Bağlantı bekleniyor' : 'Gönderiliyor'} aria-label={msg.deliveryStatus === 'queued' ? 'Bağlantı bekleniyor' : 'Gönderiliyor'}>◷</span>
+            )}
+            {isMe && !msg.deliveryStatus && (
               <span className={`message-read-ticks ${hasBeenRead ? 'is-read' : ''}`} aria-label={hasBeenRead ? (activeConversation?.isGroup ? 'Herkes okudu' : 'Okundu') : 'Gönderildi'}>
                 ✓✓
               </span>
             )}
           </span>
         </div>
+        {isMe && msg.deliveryStatus === 'failed' && (
+          <div className="message-delivery-failure">
+            <span role="status">{msg.deliveryError || 'Gönderilemedi.'}</span>
+            {msg.clientId && !isReadOnlyHistory && (
+              <button type="button" onClick={() => onRetryDelivery(msg.clientId!)}>Tekrar dene</button>
+            )}
+          </div>
+        )}
 
         {/* MESAJ SEÇENEKLERİ DROPDOWN AÇMA BUTONU */}
-        {!isSelectMode && !msg.isOffline && (
+        {!isSelectMode && !msg.deliveryStatus && (
           <button
             className={`message-menu-trigger ${activeDropdownMsgId === msg.id ? 'is-open' : ''}`}
             onClick={(e) => openMenu(e, msg.id)}

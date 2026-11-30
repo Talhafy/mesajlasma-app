@@ -55,7 +55,7 @@ vi.mock('@aws-sdk/client-s3', () => ({
 }));
 
 import { createPresignedUploadUrl } from '../../src/services/fileStorage';
-import { attachOwnedAsset, confirmAndApproveAsset, registerUploadedAsset } from '../../src/services/uploadedAssetService';
+import { attachOwnedAsset, cloneAssetForOwner, confirmAndApproveAsset, registerUploadedAsset } from '../../src/services/uploadedAssetService';
 
 describe('Quarantine Asset Security Flow unit tests', () => {
   beforeEach(() => {
@@ -96,6 +96,31 @@ describe('Quarantine Asset Security Flow unit tests', () => {
     });
 
     await expect(attachOwnedAsset('test.png', 'user-1')).rejects.toThrow('karantinada');
+  });
+
+  const forward = (status: UploadedAssetStatus, expiresAt: Date | null = null) => cloneAssetForOwner({
+    sourceFileKey: 'source.enc', originalName: 'encrypted.enc', ownerId: 'forwarder',
+    sourceAsset: { status, expiresAt, mimeType: 'application/octet-stream', sizeBytes: 42, checksum: 'digest' }
+  });
+
+  it('creates a temporary ready copy that can be attached by the forwarder', async () => {
+    const fileKey = await forward(UploadedAssetStatus.ATTACHED);
+    const { data } = createMock.mock.lastCall![0];
+    expect(data).toMatchObject({ fileKey, ownerId: 'forwarder', status: 'READY', expiresAt: expect.any(Date) });
+    expect(fileKey).not.toBe('source.enc');
+    findUniqueMock.mockResolvedValueOnce({ id: 'copy', ...data });
+    await attachOwnedAsset(fileKey, 'forwarder');
+    expect(updateMock).toHaveBeenCalledWith({
+      where: { id: 'copy' }, data: { status: 'ATTACHED', expiresAt: null, attachedAt: expect.any(Date) }
+    });
+  });
+
+  it.each([
+    [UploadedAssetStatus.QUARANTINE, null], [UploadedAssetStatus.REJECTED, null],
+    [UploadedAssetStatus.READY, new Date(0)]
+  ] as const)('rejects forwarding an ineligible source (%s, %s)', async (status, expiresAt) => {
+    await expect(forward(status, expiresAt)).rejects.toMatchObject({ code: 'ASSET_EXPIRED_OR_REJECTED' });
+    expect(createMock).not.toHaveBeenCalled();
   });
 
   it('should approve quarantined asset to READY status', async () => {

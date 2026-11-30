@@ -1358,8 +1358,7 @@ export const encryptOutgoingMessage = async (
       const clientState = deserializeTsMlsClientState(state.tsMlsStateBase64);
       const clientId = binding.clientId ?? crypto.randomUUID();
       const queued = await readQueuedMlsDelivery(userId, conversationId, clientId);
-      if (queued) {
-        if (queued.epoch !== state.currentEpoch || queued.senderDeviceId !== identity.deviceId) return null;
+      if (queued?.epoch === state.currentEpoch && queued.senderDeviceId === identity.deviceId) {
         return { clientId, protocolVersion: 2, epoch: queued.epoch, senderDeviceId: queued.senderDeviceId,
           ciphertext: queued.ciphertext, encryptedFileMetadata: null };
       }
