@@ -30,7 +30,7 @@ export interface CustomRequest extends Request {
 const vaultSetupRoutes = new Set([
   'GET /user/me', 'GET /mls/account-history/key', 'POST /mls/account-history/vault',
   'PUT /mls/account-history/vault/access', 'POST /mls/devices', 'POST /mls/key-packages',
-  'POST /mls/account-history/approve-device', 'POST /logout-all'
+  'POST /mls/account-history/device-challenge', 'POST /mls/account-history/approve-device', 'POST /logout-all'
 ]);
 /**
  * JWT Access Token Doğrulama Fonksiyonu

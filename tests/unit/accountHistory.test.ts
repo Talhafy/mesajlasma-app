@@ -1,6 +1,7 @@
 import { expect, it, vi } from 'vitest';
 
 const { findMessages, storeCopies } = vi.hoisted(() => ({ findMessages: vi.fn(), storeCopies: vi.fn() }));
+const { findSession, bindSession } = vi.hoisted(() => ({ findSession: vi.fn(), bindSession: vi.fn() }));
 const { findDevice, findDevices, findMembers, findAccountKeys, findVault, saveVault, updateVault, updateDevice } = vi.hoisted(() => ({
   findDevice: vi.fn(), findDevices: vi.fn(), findMembers: vi.fn(), findAccountKeys: vi.fn(), findVault: vi.fn(),
   saveVault: vi.fn(), updateVault: vi.fn(), updateDevice: vi.fn()
@@ -10,13 +11,30 @@ vi.mock('../../src/db', () => ({ default: {
   userDevice: { findFirst: findDevice, findMany: findDevices, updateMany: updateDevice }, participant: { findMany: findMembers },
   accountHistoryKey: { findMany: findAccountKeys, findUnique: findVault },
   $transaction: (run: (tx: unknown) => unknown) => run({
-    $queryRaw: vi.fn(), userDevice: { findFirst: findDevice },
+    $queryRaw: vi.fn(), userDevice: { findFirst: findDevice, updateMany: updateDevice },
+    refreshSession: { findFirst: findSession, updateMany: bindSession },
     accountHistoryKey: { findUnique: findVault, upsert: saveVault, updateMany: updateVault }
   })
 } }));
 
-import { approveAccountVaultDevice, historyDeliveryFor, historyVersion, listHistoryRepairs, requireVaultRecipients,
+import { historyDeliveryFor, historyVersion, listHistoryRepairs, requireVaultRecipients,
   setupAccountVault, storeAccountHistory, updateAccountVaultAccess, verifyHistoryDelivery } from '../../src/services/accountHistoryService';
+import { createDeviceChallenge, validDeviceChallenge, verifyAccessToken } from '../../src/services/authTokens';
+import { bindDeviceSession } from '../../src/services/deviceSessionService';
+import { accountHistorySchemas } from '../../src/validation/schemas';
+
+it('limits a device challenge to its authenticated session, device and lifetime', () => {
+  const challenge = createDeviceChallenge('owner', 'session', 'device');
+  expect(challenge).not.toBe(createDeviceChallenge('owner', 'session', 'device'));
+  expect(validDeviceChallenge(challenge, 'owner', 'session', 'device')).toBe(true);
+  expect(validDeviceChallenge(challenge, 'other', 'session', 'device')).toBe(false);
+  expect(validDeviceChallenge(challenge, 'owner', 'other', 'device')).toBe(false);
+  expect(validDeviceChallenge(challenge, 'owner', 'session', 'other')).toBe(false);
+  expect(() => verifyAccessToken(challenge)).toThrow();
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 121_000);
+  try { expect(validDeviceChallenge(challenge, 'owner', 'session', 'device')).toBe(false); }
+  finally { clock.mockRestore(); }
+});
 
 it('requires the vault and a recovery or active device signature for the current vault revision', async () => {
   const keys = await Promise.all(['vault', 'recovery', 'device'].map(async () => {
@@ -82,13 +100,29 @@ it('accepts a vault authorized by an existing MLS device and grants another devi
   await setupAccountVault('owner', { ...wrapped, proof });
   expect(saveVault).toHaveBeenCalledWith(expect.objectContaining({ update: expect.objectContaining({ vaultApproval: authority, revision: 1 }) }));
 
-  const device = { id: 'new-device', signaturePublicKey: 'new-device-public', approvedAt: null };
+  const device = { id: '79b09c74-ed78-42fc-ae15-ad2f4850b889', signaturePublicKey: await exportKey('raw', issuer.publicKey), approvedAt: null };
   const approved = await sign(signing.privateKey, ['account-vault-device-v1', 'owner', device.id, device.signaturePublicKey]);
-  findVault.mockResolvedValueOnce({ vaultApproval: authority }).mockResolvedValueOnce({ vaultApproval: authority });
-  findDevice.mockResolvedValueOnce({ ...device, signaturePublicKey: 'other-key' }).mockResolvedValueOnce(device);
+  const challenge = createDeviceChallenge('owner', 'session', device.id);
+  const deviceProof = await sign(issuer.privateKey, ['device-session-v1', 'owner', 'session', device.id, challenge]);
+  const approval = { deviceId: device.id, signature: approved, challenge, deviceProof };
+  expect(accountHistorySchemas.approveVaultDevice.safeParse({ deviceId: device.id, signature: approved }).success).toBe(false);
+  findSession.mockResolvedValue({ deviceId: null });
+  findVault.mockResolvedValue({ vaultApproval: authority });
+  findDevice.mockResolvedValueOnce({ ...device, signaturePublicKey: 'other-key' })
+    .mockResolvedValueOnce({ ...device, approvedAt: new Date() }).mockResolvedValue(device);
   updateDevice.mockResolvedValueOnce({ count: 1 });
-  await expect(approveAccountVaultDevice('owner', device.id, approved)).rejects.toMatchObject({ code: 'MLS_DEVICE_APPROVAL_INVALID' });
-  await expect(approveAccountVaultDevice('owner', device.id, approved)).resolves.toBe(true);
+  bindSession.mockResolvedValueOnce({ count: 1 });
+  await expect(bindDeviceSession('owner', 'session', approval)).rejects.toMatchObject({ code: 'MLS_DEVICE_APPROVAL_INVALID' });
+  await expect(bindDeviceSession('owner', 'session', { ...approval, deviceProof: approved })).rejects.toMatchObject({ code: 'MLS_DEVICE_APPROVAL_INVALID' });
+  await expect(bindDeviceSession('owner', 'other-session', approval)).rejects.toMatchObject({ code: 'MLS_DEVICE_APPROVAL_INVALID' });
+  expect(bindSession).not.toHaveBeenCalled();
+  await expect(bindDeviceSession('owner', 'session', approval)).resolves.toBe(true);
+  findSession.mockResolvedValueOnce({ deviceId: device.id });
+  await expect(bindDeviceSession('owner', 'session', approval)).rejects.toMatchObject({ statusCode: 409 });
+  expect(bindSession).toHaveBeenCalledExactlyOnceWith({
+    where: { userId: 'owner', sessionId: 'session', deviceId: null, revokedAt: null, expiresAt: { gt: expect.any(Date) } },
+    data: { deviceId: device.id }
+  });
   expect(updateDevice).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ data: expect.objectContaining({
     approvedByVault: true, approvedByDeviceId: 'main-device', approvalSignature: approved
   }) }));

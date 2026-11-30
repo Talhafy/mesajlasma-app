@@ -25,6 +25,7 @@ const mockPrisma = vi.hoisted(() => ({
     findFirst: vi.fn(),
     updateMany: vi.fn()
   },
+  accountHistoryKey: { findMany: vi.fn() },
   participant: {
     findUnique: vi.fn(),
     findFirst: vi.fn(),
@@ -92,6 +93,24 @@ describe('MLS Delivery Service, Server-Side Signature & Authorization Hardening'
       joinedAt: new Date('2026-01-01T00:00:00Z'),
       conversation: { isDeleted: false }
     });
+  });
+
+  it('limits historical sender certificates to a visible message from a membership period', async () => {
+    const member = { userId: 'reader', joinedAt: new Date('2026-01-01'), leftAt: new Date('2026-02-01'),
+      isActive: false, historyPeriods: [], historyClearedAt: new Date('2026-01-05') };
+    mockPrisma.participant.findUnique.mockResolvedValue(member);
+    const message = { id: 'message', conversationId: CONV_ID, senderId: 'author', createdAt: new Date('2026-01-12') };
+    mockPrisma.message.findFirst.mockResolvedValueOnce({ ...message, createdAt: member.historyClearedAt })
+      .mockResolvedValueOnce({ ...message, createdAt: new Date('2026-02-02') }).mockResolvedValueOnce(message);
+    for (let i = 0; i < 2; i++) {
+      await expect(mlsDeliveryService.getHistoryDeviceDirectory('reader', CONV_ID, 'message'))
+        .rejects.toMatchObject({ code: 'MESSAGE_NOT_FOUND' });
+    }
+    expect(mockPrisma.userDevice.findMany).not.toHaveBeenCalled();
+    mockPrisma.userDevice.findMany.mockResolvedValueOnce([]);
+    mockPrisma.accountHistoryKey.findMany.mockResolvedValueOnce([]);
+    expect((await mlsDeliveryService.getHistoryDeviceDirectory('reader', CONV_ID, 'message')).userIds).toEqual(['author']);
+    expect(mockPrisma.userDevice.findMany.mock.lastCall?.[0].where.userId).toEqual({ in: ['author'] });
   });
 
   it('validates MSE1 client-side encrypted blob magic signature', () => {

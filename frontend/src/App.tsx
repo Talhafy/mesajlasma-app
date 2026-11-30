@@ -43,7 +43,7 @@ import { useConfirm } from './context/useConfirm';
 import { useSocketSession } from './hooks/useSocketSession';
 import { useCallManager, type CallHistoryItem } from './hooks/useCallManager';
 import { useChatManager } from './hooks/useChatManager';
-import { base64ToBytes, forgetRememberedVaultSession, getStoredDeviceIdentity, isVaultUnlocked, lockVault, openDeviceVault } from './crypto/vault';
+import { base64ToBytes, forgetRememberedVaultSession, getStoredDeviceIdentity, isVaultUnlocked, lockVault, openDeviceVault, type StoredDeviceIdentity } from './crypto/vault';
 import { accountVaultMode, approveDeviceWithAccountVault, prepareAccountHistoryPasswordChange, recoverAccountVault, setupAccountVault,
   rememberAccountVault, resumeAccountVault, syncAccountHistoryBeforeLogout, unlockAccountVault } from './crypto/accountHistory';
 import { mergeMessage } from './components/ChatArea/chatTimeline';
@@ -65,6 +65,17 @@ import {
 const CallModal = lazy(() => import('./components/Call/CallModal'));
 
 export type { CallHistoryItem };
+
+const confirmBrowserSession = async (identity: StoredDeviceIdentity, signal: AbortSignal) => {
+  const sessionId = getAccessSessionId();
+  if (!sessionId) throw new Error('Oturum sona erdi.');
+  await approveDeviceWithAccountVault(identity.userId, sessionId, identity.deviceId, identity.signaturePublicKeyBase64, async (bytes) => {
+    const cs = await getTsMlsCiphersuite();
+    const key = base64ToBytes(identity.signaturePrivateKeyPkcs8Base64);
+    try { return await cs.signature.sign(key, bytes); }
+    finally { key.fill(0); }
+  }, signal);
+};
 
 export default function App() {
   const confirm = useConfirm();
@@ -270,7 +281,7 @@ export default function App() {
         const sessionId = getAccessSessionId();
         const identity = await getStoredDeviceIdentity(user.id);
         if (sessionId && identity && await resumeAccountVault(user.id, sessionId, identity.deviceId, controller.signal)) {
-          await approveDeviceWithAccountVault(user.id, identity.deviceId, identity.signaturePublicKeyBase64, controller.signal);
+          await confirmBrowserSession(identity, controller.signal);
           if (controller.signal.aborted || sessionAttemptRef.current !== attempt) return;
           showChats(user);
           return;
@@ -860,7 +871,7 @@ export default function App() {
         const identity = await registerDeviceForAccountVault(user.id, signal);
         signal.throwIfAborted();
         try {
-          await approveDeviceWithAccountVault(user.id, identity.deviceId, identity.signaturePublicKeyBase64, signal);
+          await confirmBrowserSession(identity, signal);
         } catch {
           throw new Error('Bu tarayıcı onaylanamadı. Yeniden giriş yapıp tekrar dene.');
         }

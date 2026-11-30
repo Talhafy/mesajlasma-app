@@ -19,7 +19,7 @@ import prisma from '../db';
 import { deviceSessionRoom } from './deviceSessionService';
 import { AppError } from '../errors/AppError';
 import { requireActiveParticipant, requireHistoryParticipant } from './conversationAccess';
-import { publicVaultAuthority } from './accountHistoryService';
+import { listHistoryReaders, publicVaultAuthority } from './accountHistoryService';
 
 const LOW_KEY_PACKAGE_THRESHOLD = 5;
 const textEncoder = new TextEncoder();
@@ -270,6 +270,26 @@ export const getConversationDeviceDirectory = async (userId: string, conversatio
     } }
   });
   const userIds = conversation.participants.map((member) => member.userId);
+  return { ...await deviceDirectory(userIds), isGroup: conversation.isGroup, adminId: conversation.adminId };
+};
+
+export const getHistoryDeviceDirectory = async (userId: string, conversationId: string, messageId: string) => {
+  const viewer = await requireHistoryParticipant(conversationId, userId);
+  const message = await prisma.message.findFirst({
+    where: { id: messageId, conversationId, isDeletedForEveryone: false, deletions: { none: { userId } },
+      OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] },
+    select: { id: true, conversationId: true, senderId: true, createdAt: true }
+  });
+  if (!message || (viewer.historyClearedAt && message.createdAt <= viewer.historyClearedAt) ||
+      ![viewer, ...(viewer.historyPeriods ?? [])].some(({ joinedAt, leftAt }) =>
+        message.createdAt >= joinedAt && (!leftAt || message.createdAt <= leftAt))) {
+    throw AppError.notFound('MESSAGE_NOT_FOUND', 'Geçmiş mesajı bulunamadı.');
+  }
+  const users = message.senderId === userId ? await listHistoryReaders(message) : [message.senderId];
+  return deviceDirectory(users);
+};
+
+const deviceDirectory = async (userIds: string[]) => {
   const devices = await prisma.userDevice.findMany({
     where: { userId: { in: userIds }, approvedAt: { not: null } },
     select: {
@@ -280,7 +300,7 @@ export const getConversationDeviceDirectory = async (userId: string, conversatio
   const vaults = await prisma.accountHistoryKey.findMany({ where: { userId: { in: userIds } },
     select: { userId: true, publicKey: true, vaultApproval: true } });
   const vaultAuthorities = vaults.flatMap((vault) => publicVaultAuthority(vault.userId, vault.publicKey, vault.vaultApproval));
-  return { userIds, devices, vaultAuthorities, isGroup: conversation.isGroup, adminId: conversation.adminId };
+  return { userIds, devices, vaultAuthorities };
 };
 
 export const listDeviceConversationIds = async (userId: string) => (

@@ -242,6 +242,7 @@ export default function SecurityVaultModal({
       <details className="security-vault-section">
         <summary>Yedekten kurtar</summary>
         <div className="security-vault-backup">
+          <p>Daha önce oluşturduğun bir geçmiş yedeğini bu cihazda açabilirsin. Kasa parolanı unuttuysan kasa erişimi bölümünü kullan.</p>
           {latestBackupAt && (
             <p>Son yedek <time dateTime={latestBackupAt}>{new Date(latestBackupAt).toLocaleString('tr-TR')}</time></p>
           )}

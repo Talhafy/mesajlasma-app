@@ -1,4 +1,5 @@
 import { api } from '../api/httpClient';
+import { loadTrustedDirectory, signedFields, verifySignature } from './deviceTrust';
 import type { Message } from '../types/chat';
 import {
   base64ToBytes, bytesToBase64, clearLegacyAccountHistoryKey, getStoredDeviceIdentity, isVaultUnlocked, listAllLocalMessages, readAccountHistoryKey,
@@ -20,10 +21,10 @@ interface WrappedKey extends PasswordEnvelope {
   vaultRecovery?: RecoveryEnvelope | null;
 }
 
-type HistoryMessage = Pick<VaultMessageEntry, 'id' | 'conversationId' | 'ciphertext' | 'content' | 'encryptedFileMetadata'>;
+type HistoryMessage = Pick<VaultMessageEntry, 'id' | 'conversationId' | 'ciphertext' | 'content' | 'encryptedFileMetadata' | 'senderId' | 'senderDeviceId'>;
 type Copy = NonNullable<Message['accountHistoryCopy']>;
 export type SyncedHistoryCopy = Copy & { messageId: string };
-type HistoryRecipients = { recipients: { userId: string; publicKey: string }[]; devices?: { userId: string; deviceId: string; publicKey: string }[] };
+type HistoryRecipients = { recipients: { userId: string; publicKey: string }[]; devices?: { userId: string; deviceId: string; publicKey: string; signature: string }[] };
 type RepairCandidate = Message & HistoryRecipients;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -390,12 +391,29 @@ export const recoverAccountVault = async (
   }
 };
 
-export const approveDeviceWithAccountVault = async (userId: string, deviceId: string, publicKey: string, signal: AbortSignal) => {
+export const approveDeviceWithAccountVault = async (
+  userId: string, sessionId: string, deviceId: string, publicKey: string, sign: SignHistory, signal: AbortSignal
+) => {
   const approval = sessions.get(userId)?.approval;
   if (!approval) throw new Error('Kasa anahtarı bulunamadı.');
+  const requestChallenge = () => api.post<{ bound: true } | { bound: false; challenge: string }>(
+    '/mls/account-history/device-challenge', { deviceId }, { signal }
+  );
+  const { data } = await requestChallenge();
+  if (data.bound) return;
+  const { challenge } = data;
   const input = encoder.encode(JSON.stringify(['account-vault-device-v1', userId, deviceId, publicKey]));
   const signature = await crypto.subtle.sign('Ed25519', approval, input);
-  await api.post('/mls/account-history/approve-device', { deviceId, signature: bytesToBase64(new Uint8Array(signature)) }, { signal });
+  const deviceProof = await sign(encoder.encode(JSON.stringify(['device-session-v1', userId, sessionId, deviceId, challenge])));
+  try {
+    await api.post('/mls/account-history/approve-device', {
+      deviceId, signature: bytesToBase64(new Uint8Array(signature)), challenge, deviceProof: bytesToBase64(deviceProof)
+    }, { signal });
+  } catch (error) {
+    // Another tab may have completed the same session while this tab was signing.
+    if ((error as { response?: { status?: number } })?.response?.status === 409 && (await requestChallenge()).data.bound) return;
+    throw error;
+  }
 };
 
 const schedule = (userId: string, session: HistorySession, delay: number) => {
@@ -424,7 +442,8 @@ const flush = async (userId: string, session: HistorySession) => {
         if (session.pending.get(message.id) === message) session.pending.delete(message.id);
         continue;
       }
-      const bytes = encoder.encode(JSON.stringify({ content: message.content, encryptedFileMetadata: message.encryptedFileMetadata ?? null }));
+      const bytes = encoder.encode(JSON.stringify({ senderId: message.senderId, senderDeviceId: message.senderDeviceId,
+        content: message.content, encryptedFileMetadata: message.encryptedFileMetadata ?? null }));
       try {
         const iv = crypto.getRandomValues(new Uint8Array(12));
         const sealed = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: copyContext(userId, message, version) }, session.key, bytes);
@@ -467,7 +486,7 @@ const flush = async (userId: string, session: HistorySession) => {
 
 export const queueAccountHistoryMessage = (userId: string, message: HistoryMessage) => {
   const session = sessions.get(userId);
-  if (!session || session.signal.aborted || !message.ciphertext) return;
+  if (!session || session.signal.aborted || !message.ciphertext || !message.senderId || !message.senderDeviceId) return;
   session.pending.set(message.id, message);
   schedule(userId, session, 1_500);
 };
@@ -511,8 +530,9 @@ export const recoverAccountHistoryMessage = async (userId: string, message: Mess
     const bytes = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: cryptoBytes(base64ToBytes(copy.iv)),
       additionalData: copyContext(userId, message, copy.version) }, session.key, cryptoBytes(base64ToBytes(copy.payload))));
     try {
-      const restored = JSON.parse(decoder.decode(bytes)) as Pick<VaultMessageEntry, 'content' | 'encryptedFileMetadata'>;
-      return !session.signal.aborted && typeof restored.content === 'string' ? restored : null;
+      const restored = JSON.parse(decoder.decode(bytes)) as HistoryMessage;
+      return !session.signal.aborted && typeof restored.content === 'string' && message.senderId && message.senderDeviceId &&
+        restored.senderId === message.senderId && restored.senderDeviceId === message.senderDeviceId ? restored : null;
     } finally {
       bytes.fill(0);
     }
@@ -542,10 +562,26 @@ export const registerHistoryDevice = async (userId: string, deviceId: string, si
   return navigator.locks ? navigator.locks.request(`history-device:${userId}:${deviceId}`, { signal }, provision) : provision();
 };
 
-export const createAccountHistoryDelivery = async (userId: string, item: StoredMlsDelivery, sign: SignHistory, repairRecipients?: HistoryRecipients) => {
+export const createAccountHistoryDelivery = async (userId: string, item: StoredMlsDelivery, sign: SignHistory, repairRecipients?: HistoryRecipients & { id: string }) => {
   const data = repairRecipients ?? (await api.get<HistoryRecipients>(`/mls/account-history/recipients/${item.conversationId}`, {
     params: { messageId: item.editId }
   })).data;
+  const trust = await loadTrustedDirectory(userId, item.conversationId, repairRecipients?.id ?? item.editId);
+  const accounts = new Set(data.recipients.map((recipient) => recipient.userId));
+  if (!repairRecipients && (accounts.size !== data.recipients.length || accounts.size !== trust.userIds.length ||
+      trust.userIds.some((id) => !accounts.has(id)))) throw new Error('Sohbetin geçmiş alıcıları değişti.');
+  for (const recipient of data.recipients) {
+    if (!recipient.publicKey || trust.historyKeys.get(recipient.userId) !== recipient.publicKey) {
+      throw new Error('Alıcının geçmiş anahtarı doğrulanamadı.');
+    }
+  }
+  for (const recipient of data.devices ?? []) {
+    const signer = trust.active.get(recipient.deviceId);
+    if (!signer || signer.userId !== recipient.userId || !await verifySignature(signer.signaturePublicKey, recipient.signature,
+      signedFields(['account-history-device-v1', recipient.userId, recipient.deviceId, recipient.publicKey]))) {
+      throw new Error('Alıcı cihazın geçmiş anahtarı doğrulanamadı.');
+    }
+  }
   const version = await messageVersion(item.ciphertext);
   const parameters = deliveryParameters(item.conversationId, userId, item.editId ?? item.clientId, version);
   const context = encoder.encode(JSON.stringify(parameters));
@@ -609,9 +645,11 @@ export const recoverDeliveredHistoryMessage = async (userId: string, message: Me
     if (envelope.target !== target || envelope.version !== await messageVersion(message.ciphertext)) return null;
     const parameters = deliveryParameters(message.conversationId, message.senderId, target, envelope.version);
     const context = encoder.encode(JSON.stringify(parameters));
-    const signer = await crypto.subtle.importKey('raw', cryptoBytes(base64ToBytes(envelope.signer)), 'Ed25519', false, ['verify']);
+    const trust = await loadTrustedDirectory(userId, message.conversationId, message.id);
+    const signer = trust.active.get(message.senderDeviceId);
+    if (!signer || signer.userId !== message.senderId || signer.signaturePublicKey !== envelope.signer) return null;
     const signed = encoder.encode(JSON.stringify([...parameters, envelope.iv, envelope.payload]));
-    if (!await crypto.subtle.verify('Ed25519', signer, cryptoBytes(base64ToBytes(envelope.signature)), signed)) return null;
+    if (!await verifySignature(signer.signaturePublicKey, envelope.signature, signed)) return null;
     const accountKey = !session?.signal.aborted && (envelope.key ?? envelope.keys?.[userId]);
     if (session && accountKey) {
       raw = await crypto.subtle.decrypt({ name: 'RSA-OAEP', label: context }, session.inbox, cryptoBytes(base64ToBytes(accountKey)))

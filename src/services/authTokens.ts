@@ -83,6 +83,23 @@ export const verifyAccessToken = (token: string): AccessTokenPayload => {
  */
 export const createRefreshToken = () => randomBytes(48).toString('base64url');
 
+const deviceChallengeOptions = { issuer: jwtOptions.issuer, audience: 'mesajlasma-device-binding' } as const;
+
+export const createDeviceChallenge = (userId: string, sessionId: string, deviceId: string) => jwt.sign(
+  { userId, sessionId, deviceId }, jwtSecret,
+  { ...deviceChallengeOptions, algorithm: 'HS256', expiresIn: '2m', jwtid: randomBytes(32).toString('base64url') }
+);
+
+export const validDeviceChallenge = (challenge: string, userId: string, sessionId: string, deviceId: string) => {
+  try {
+    const claims = jwt.verify(challenge, jwtSecret, { ...deviceChallengeOptions, algorithms: ['HS256'] });
+    return typeof claims !== 'string' && claims.userId === userId && claims.sessionId === sessionId &&
+      claims.deviceId === deviceId && typeof claims.exp === 'number' && typeof claims.jti === 'string';
+  } catch {
+    return false;
+  }
+};
+
 /**
  * Veritabanında sızma olsa bile ham token'ın açığa çıkmaması için HMAC SHA-256 özeti üretir.
  */

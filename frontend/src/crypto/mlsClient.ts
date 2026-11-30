@@ -72,6 +72,7 @@ import {
   encodeWelcome
 } from 'ts-mls/welcome.js';
 import { api } from '../api/httpClient';
+import { approvalBytes, loadTrustedDirectory } from './deviceTrust';
 import type { Message } from '../types/chat';
 import { createAccountHistoryDelivery, queueAccountHistoryMessage, recoverAccountHistoryMessage, recoverDeliveredHistoryMessage,
   registerHistoryDevice, syncAuthoredHistory } from './accountHistory';
@@ -84,7 +85,6 @@ import {
   getConversationMlsState,
   getStoredDeviceIdentity,
   peekEphemeralKeyPackageBundle,
-  pinAccountRoot,
   isVaultUnlocked,
   readPendingMlsCommit,
   savePendingMlsCommit,
@@ -641,22 +641,6 @@ export const registerDeviceForAccountVault = async (userId: string, signal: Abor
   return identity;
 };
 
-type DirectoryDevice = {
-  id: string;
-  userId: string;
-  signaturePublicKey: string;
-  approvedByDeviceId: string | null;
-  approvalSignature: string | null;
-  approvedByVault?: boolean;
-  revokedAt: string | null;
-};
-
-type DeviceDirectory = { userIds: string[]; devices: DirectoryDevice[]; isGroup: boolean; adminId: string | null;
-  vaultAuthorities?: { userId: string; issuerId: string; historyPublicKey: string; publicKey: string; signature: string }[] };
-
-const approvalBytes = (userId: string, approverId: string, deviceId: string, publicKey: string) =>
-  textEncoder.encode(JSON.stringify(['mls-device-approval-v1', userId, approverId, deviceId, publicKey]));
-
 export const deviceApprovalCode = async (publicKey: string) => {
   const hash = await sha256Bytes(base64ToBytes(publicKey));
   return Array.from(hash.subarray(0, 12), (byte) => byte.toString(16).padStart(2, '0')).join('');
@@ -686,44 +670,8 @@ export const revokeMlsDevice = async (identity: StoredDeviceIdentity, deviceId: 
 };
 
 const loadDevicePolicy = async (localUserId: string, conversationId: string) => {
-  const { data } = await api.get<DeviceDirectory>('/mls/conversations/' + conversationId + '/devices');
-  const cs = await getTsMlsCiphersuite();
-  const active = new Map<string, DirectoryDevice>();
-  for (const userId of data.userIds) {
-    const devices = data.devices.filter((device) => device.userId === userId);
-    const roots = devices.filter((device) => !device.approvedByDeviceId && !device.approvalSignature);
-    if (roots.length !== 1) continue;
-    const [root] = roots;
-    if (!await pinAccountRoot(localUserId, userId, root.id, root.signaturePublicKey)) {
-      throw new Error('Hesabın güvenlik anahtarı değişti.');
-    }
-    const verified = new Set([root.id]);
-    const vault = data.vaultAuthorities?.find((entry) => entry.userId === userId);
-    for (let pass = 0; pass < devices.length; pass++) {
-      let changed = false;
-      for (const device of devices) {
-        if (verified.has(device.id) || !device.approvedByDeviceId || !device.approvalSignature ||
-            !verified.has(device.approvedByDeviceId)) continue;
-        const signer = devices.find((candidate) => candidate.id === device.approvedByDeviceId)!;
-        const signedByVault = device.approvedByVault && vault?.issuerId === signer.id &&
-          await cs.signature.verify(base64ToBytes(signer.signaturePublicKey),
-            textEncoder.encode(JSON.stringify(['account-vault-authority-v1', userId, signer.id, vault.historyPublicKey, vault.publicKey])),
-            base64ToBytes(vault.signature)) &&
-          await cs.signature.verify(base64ToBytes(vault.publicKey),
-            textEncoder.encode(JSON.stringify(['account-vault-device-v1', userId, device.id, device.signaturePublicKey])),
-            base64ToBytes(device.approvalSignature));
-        if (signedByVault || (!device.approvedByVault && await cs.signature.verify(base64ToBytes(signer.signaturePublicKey),
-          approvalBytes(userId, signer.id, device.id, device.signaturePublicKey), base64ToBytes(device.approvalSignature)))) {
-          verified.add(device.id);
-          changed = true;
-        }
-      }
-      if (!changed) break;
-    }
-    for (const device of devices) {
-      if (verified.has(device.id) && !device.revokedAt) active.set(device.id, device);
-    }
-  }
+  const data = await loadTrustedDirectory(localUserId, conversationId);
+  const { active } = data;
   return {
     active,
     userIds: data.userIds,
@@ -1804,6 +1752,7 @@ export const decryptIncomingMessage = async (userId: string, message: Message, a
   const delivery = message.historyDelivery;
   if (!decrypted.decryptionPending && !(delivery?.vaultOnly && (delivery.key || delivery.keys?.[userId]))) {
     queueAccountHistoryMessage(userId, {
+      senderId: decrypted.senderId, senderDeviceId: decrypted.senderDeviceId,
       id: decrypted.id, conversationId: decrypted.conversationId, ciphertext: message.ciphertext, content: decrypted.content,
       encryptedFileMetadata: decrypted.encryptedFileMetadata ? JSON.parse(decrypted.encryptedFileMetadata) as EncryptedFileMetadata : null
     });

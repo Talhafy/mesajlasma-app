@@ -258,6 +258,7 @@ model UserDevice {
   deviceName         String          @default("Web Browser")
   signaturePublicKey String
   historyPublicKey   String?
+  historyKeySignature String?
   credential         String
   lastActiveAt       DateTime        @default(now())
   revokedAt          DateTime?

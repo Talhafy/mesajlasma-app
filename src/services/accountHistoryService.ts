@@ -77,12 +77,13 @@ export const enrollAccountHistory = async (userId: string, password: string, wra
 
 export const loadHistoryRecipients = async (userIds: string[], client: Pick<typeof prisma, 'accountHistoryKey' | 'userDevice'> = prisma) => {
   const [recipients, rows] = await Promise.all([
-    client.accountHistoryKey.findMany({ where: { userId: { in: userIds } }, select: { userId: true, publicKey: true } }),
-    client.userDevice.findMany({ where: { userId: { in: userIds }, approvedAt: { not: null }, revokedAt: null, historyPublicKey: { not: null } },
-      select: { id: true, userId: true, historyPublicKey: true } })
+    client.accountHistoryKey.findMany({ where: { userId: { in: userIds }, ...configuredVault }, select: { userId: true, publicKey: true } }),
+    client.userDevice.findMany({ where: { userId: { in: userIds }, approvedAt: { not: null }, revokedAt: null,
+      historyPublicKey: { not: null }, historyKeySignature: { not: null } },
+      select: { id: true, userId: true, historyPublicKey: true, historyKeySignature: true } })
   ]);
   const devices = rows.map((device) => ({
-    userId: device.userId, deviceId: device.id, publicKey: device.historyPublicKey!
+    userId: device.userId, deviceId: device.id, publicKey: device.historyPublicKey!, signature: device.historyKeySignature!
   }));
   return { recipients, devices };
 };
@@ -181,20 +182,27 @@ export const updateAccountVaultAccess = async (userId: string, input: VaultAcces
     if (result.count !== 1) throw AppError.conflict('CONFLICT', 'Kasa bilgileri değişti. Yeniden deneyin.');
   });
 
-export const approveAccountVaultDevice = async (userId: string, deviceId: string, signature: string) => {
+export type VaultDeviceApproval = { deviceId: string; signature: string; challenge: string; deviceProof: string };
+
+export const approveAccountVaultDevice = async (userId: string, sessionId: string,
+  { deviceId, signature, challenge, deviceProof }: VaultDeviceApproval,
+  tx: Prisma.TransactionClient
+) => {
   const [vault, device] = await Promise.all([
-    prisma.accountHistoryKey.findUnique({ where: { userId }, select: { vaultApproval: true } }),
-    prisma.userDevice.findFirst({ where: { id: deviceId, userId, revokedAt: null } })
+    tx.accountHistoryKey.findUnique({ where: { userId }, select: { vaultApproval: true } }),
+    tx.userDevice.findFirst({ where: { id: deviceId, userId, revokedAt: null } })
   ]);
   const authority = vault?.vaultApproval as VaultAuthority | null;
   if (!authority || !device || !await verifyDeviceSignature(authority.publicKey, signature,
-    ['account-vault-device-v1', userId, deviceId, device.signaturePublicKey])) {
+    ['account-vault-device-v1', userId, deviceId, device.signaturePublicKey]) ||
+    !await verifyDeviceSignature(device.signaturePublicKey, deviceProof, ['device-session-v1', userId, sessionId, deviceId, challenge])) {
     throw AppError.forbidden('MLS_DEVICE_APPROVAL_INVALID', 'Kasa üzerinden cihaz onayı doğrulanamadı.');
   }
   if (device.approvedAt) return false;
-  const result = await prisma.userDevice.updateMany({ where: { id: deviceId, userId, revokedAt: null, approvedAt: null },
+  const result = await tx.userDevice.updateMany({ where: { id: deviceId, userId, revokedAt: null, approvedAt: null },
     data: { approvedAt: new Date(), approvedByVault: true, approvedByDeviceId: authority.issuerId, approvalSignature: signature } });
-  return result.count === 1;
+  if (result.count !== 1) throw AppError.conflict('CONFLICT', 'Cihaz kaydı değişti.');
+  return true;
 };
 
 export const registerHistoryDevice = async (userId: string, { deviceId, publicKey, signature }: { deviceId: string; publicKey: string; signature: string }) => {
@@ -206,7 +214,7 @@ export const registerHistoryDevice = async (userId: string, { deviceId, publicKe
   }
   await crypto.subtle.importKey('spki', Buffer.from(publicKey, 'base64'), { name: 'RSA-OAEP', hash: 'SHA-256' }, false, ['encrypt']);
   const updated = await prisma.userDevice.updateMany({ where: { id: deviceId, userId, revokedAt: null, approvedAt: { not: null },
-    OR: [{ historyPublicKey: null }, { historyPublicKey: publicKey }] }, data: { historyPublicKey: publicKey } });
+    OR: [{ historyPublicKey: null }, { historyPublicKey: publicKey }] }, data: { historyPublicKey: publicKey, historyKeySignature: signature } });
   if (!updated.count) throw AppError.conflict('CONFLICT', 'Onaylı cihazın geçmiş anahtarı değişmiş.');
 };
 
@@ -254,8 +262,9 @@ export const removeHistoryDeliveryFor = (tx: Pick<typeof prisma, '$executeRaw'>,
   `;
 };
 
-type HistoryMember = { userId: string; isActive: boolean; joinedAt: Date; leftAt: Date | null; historyPeriods: { joinedAt: Date; leftAt: Date }[] };
+type HistoryMember = { userId: string; isActive: boolean; joinedAt: Date; leftAt: Date | null; historyClearedAt: Date | null; historyPeriods: { joinedAt: Date; leftAt: Date }[] };
 const canReadHistory = (member: HistoryMember, createdAt: Date) => (member.isActive || member.leftAt) &&
+  (!member.historyClearedAt || createdAt > member.historyClearedAt) &&
   [member, ...member.historyPeriods].some((period) => createdAt >= period.joinedAt && (!period.leftAt || createdAt <= period.leftAt));
 
 const repairSelect = {
@@ -272,7 +281,8 @@ const repairWhere = (userId: string, deviceId: string) => ({
 
 const repairMembers = (conversationIds: string[], client: Pick<typeof prisma, 'participant'> = prisma) => client.participant.findMany({
   where: { conversationId: { in: conversationIds } },
-  select: { conversationId: true, userId: true, isActive: true, joinedAt: true, leftAt: true, historyPeriods: { select: { joinedAt: true, leftAt: true } } }
+  select: { conversationId: true, userId: true, isActive: true, joinedAt: true, leftAt: true, historyClearedAt: true,
+    historyPeriods: { select: { joinedAt: true, leftAt: true } } }
 });
 
 const eligibleReaders = (message: { createdAt: Date; conversationId: string; deletions: { userId: string }[] },
@@ -318,6 +328,15 @@ export const repairHistoryMessage = async (userId: string, messageId: string, in
   if (!allowed.includes(userId)) return null;
   const { recipients, devices } = await loadHistoryRecipients(allowed);
   if (recipients.some(({ userId }) => !input.delivery.keys[userId]) || devices.some(({ deviceId }) => !input.delivery.deviceKeys?.[deviceId])) return null;
+  // Keep an existing readable copy until its recipient has a certified replacement key.
+  const previous = message.historyDelivery as StoredDelivery | null;
+  if (previous?.version === input.version) {
+    const accounts = new Set(recipients.map((recipient) => recipient.userId));
+    const certifiedDevices = new Set(devices.map((device) => device.deviceId));
+    if (Object.keys(previous.keys).some((id) => allowed.includes(id) && !accounts.has(id)) ||
+        Object.entries(previous.deviceKeys ?? {}).some(([id, recipient]) =>
+          allowed.includes(recipient.userId) && !accounts.has(recipient.userId) && !certifiedDevices.has(id))) return null;
+  }
   const target = message.editedAt ? message.id : message.clientId ?? message.id;
   const delivery = await verifyHistoryDelivery(input.delivery, message.conversationId, userId, target, message.ciphertext,
     device.signaturePublicKey, recipients.map((recipient) => recipient.userId).concat(devices.map((recipient) => recipient.userId)), devices);

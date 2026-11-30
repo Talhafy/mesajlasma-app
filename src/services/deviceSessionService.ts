@@ -1,6 +1,7 @@
 import prisma from '../db';
 import { AppError } from '../errors/AppError';
-import type { AccessTokenPayload } from './authTokens';
+import { validDeviceChallenge, type AccessTokenPayload } from './authTokens';
+import { approveAccountVaultDevice, type VaultDeviceApproval } from './accountHistoryService';
 
 export const deviceSessionRoom = (deviceId: string) => 'auth-device:' + deviceId;
 export const browserSessionRoom = (sessionId: string) => 'auth-session:' + sessionId;
@@ -20,9 +21,13 @@ export const activeDeviceSession = async ({ userId, sessionId }: AccessTokenPayl
   throw AppError.unauthorized();
 };
 
-export const bindDeviceSession = async (userId: string, sessionId: string, deviceId: string) =>
+export const bindDeviceSession = async (userId: string, sessionId: string, input: VaultDeviceApproval) =>
   prisma.$transaction(async (tx) => {
+    const { deviceId, challenge } = input;
     await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${userId} FOR UPDATE`;
+    if (!validDeviceChallenge(challenge, userId, sessionId, deviceId)) {
+      throw AppError.forbidden('MLS_DEVICE_APPROVAL_INVALID', 'Cihaz doğrulama isteği geçersiz veya süresi dolmuş.');
+    }
     const active = await tx.refreshSession.findFirst({
       where: { userId, sessionId, revokedAt: null, expiresAt: { gt: new Date() } },
       select: { deviceId: true }
@@ -31,7 +36,13 @@ export const bindDeviceSession = async (userId: string, sessionId: string, devic
     if (active.deviceId && active.deviceId !== deviceId) {
       throw AppError.forbidden('FORBIDDEN', 'Bu oturum başka bir cihaza bağlı.');
     }
-    const device = await tx.userDevice.findFirst({ where: { userId, id: deviceId, revokedAt: null, approvedAt: { not: null } } });
-    if (!device) throw AppError.unauthorized('DEVICE_ACCESS_REVOKED', 'Bu cihazın erişimi kaldırıldı.');
-    if (!active.deviceId) await tx.refreshSession.updateMany({ where: { userId, sessionId }, data: { deviceId } });
+    if (active.deviceId) throw AppError.conflict('CONFLICT', 'Bu oturum zaten cihaza bağlı.');
+    const approved = await approveAccountVaultDevice(userId, sessionId, input, tx);
+    // Binding consumes every outstanding challenge for this logical session, including after token rotation.
+    const bound = await tx.refreshSession.updateMany({
+      where: { userId, sessionId, deviceId: null, revokedAt: null, expiresAt: { gt: new Date() } },
+      data: { deviceId }
+    });
+    if (bound.count !== 1) throw AppError.unauthorized();
+    return approved;
   });

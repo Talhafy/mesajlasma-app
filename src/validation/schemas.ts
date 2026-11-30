@@ -93,7 +93,9 @@ export const accountHistorySchemas = {
       password: z.object(historyKeyFields).strict(), recovery: vaultRecovery
     }).strict()
   ]).refine((input) => input.password || input.recovery, 'Yeni kasa parolası veya kurtarma kodu gerekli.'),
-  approveVaultDevice: z.object({ deviceId: uuid, signature: z.base64().length(88) }).strict(),
+  deviceChallenge: z.object({ deviceId: uuid }).strict(),
+  approveVaultDevice: z.object({ deviceId: uuid, signature: z.base64().length(88),
+    challenge: z.string().min(1).max(2048), deviceProof: z.base64().length(88) }).strict(),
   device: z.object({ deviceId: uuid, publicKey: z.base64().length(392), signature: z.base64().length(88) }).strict(),
   repairQuery: z.object({ deviceId: uuid, cursor: uuid.optional() }).strict(),
   repairMessage: z.object({ deviceId: uuid, version: z.string().regex(/^[0-9a-f]{64}$/), delivery: historyDelivery }).strict(),

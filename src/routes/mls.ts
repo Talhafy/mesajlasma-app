@@ -18,6 +18,7 @@ import * as mlsDeliveryService from '../services/mlsDeliveryService';
 import { getAuthenticatedUserId as getUserId, getRouteParam as getParam } from '../utils/request';
 import { accountHistorySchemas, mlsSchemas } from '../validation/schemas';
 import { bindDeviceSession } from '../services/deviceSessionService';
+import { createDeviceChallenge } from '../services/authTokens';
 
 const router = express.Router();
 
@@ -59,15 +60,21 @@ router.put('/mls/account-history/vault/access', validateRequest({ body: accountH
   }
 });
 
+router.post('/mls/account-history/device-challenge', validateRequest({ body: accountHistorySchemas.deviceChallenge }), (req: CustomRequest, res: Response) => {
+  const { deviceId } = req.body;
+  if (req.deviceId && req.deviceId !== deviceId) {
+    return res.status(403).json({ error: 'Bu oturum başka bir cihaza bağlı.', code: 'FORBIDDEN' });
+  }
+  res.set('Cache-Control', 'no-store');
+  if (req.deviceId === deviceId) return res.json({ bound: true });
+  return res.json({ bound: false, challenge: createDeviceChallenge(getUserId(req), req.user!.sessionId, deviceId) });
+});
+
 router.post('/mls/account-history/approve-device', validateRequest({ body: accountHistorySchemas.approveVaultDevice }), async (req: CustomRequest, res: Response) => {
   try {
     const userId = getUserId(req);
-    const { deviceId, signature } = req.body;
-    if (req.deviceId && req.deviceId !== deviceId) {
-      return res.status(403).json({ error: 'Bu oturum başka bir cihaza bağlı.', code: 'FORBIDDEN' });
-    }
-    const approved = await accountHistoryService.approveAccountVaultDevice(userId, deviceId, signature);
-    await bindDeviceSession(userId, req.user!.sessionId, deviceId);
+    const { deviceId } = req.body;
+    const approved = await bindDeviceSession(userId, req.user!.sessionId, req.body);
     if (approved) {
       const conversationIds = await mlsDeliveryService.listDeviceConversationIds(userId);
       req.app.get('io')?.to([userId, ...conversationIds]).emit('mls:device_approved', { userId, deviceId, conversationIds });
@@ -177,10 +184,15 @@ router.post('/mls/devices/:deviceId/approve', validateRequest({
 });
 
 router.get('/mls/conversations/:id/devices', validateRequest({
-  params: mlsSchemas.conversationParams
+  params: mlsSchemas.conversationParams, query: accountHistorySchemas.recipientsQuery
 }), async (req: CustomRequest, res: Response) => {
   try {
-    res.json(await mlsDeliveryService.getConversationDeviceDirectory(getUserId(req), getParam(req, 'id')));
+    const userId = getUserId(req);
+    const conversationId = getParam(req, 'id');
+    const messageId = req.query.messageId as string | undefined;
+    res.set('Cache-Control', 'no-store').json(messageId
+      ? await mlsDeliveryService.getHistoryDeviceDirectory(userId, conversationId, messageId)
+      : await mlsDeliveryService.getConversationDeviceDirectory(userId, conversationId));
   } catch (error) {
     respondWithError(res, error, 'Sohbet cihazlar? do?rulanamad?.');
   }

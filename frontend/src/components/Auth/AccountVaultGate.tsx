@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { isAxiosError } from 'axios';
 import { generateAccountVaultRecoveryCode } from '../../crypto/accountHistory';
 import VaultRecoveryCode from './VaultRecoveryCode';
@@ -35,6 +35,11 @@ export default function AccountVaultGate({ mode, open, recover, retry, logout }:
   const [confirmed, setConfirmed] = useState(false);
   const settingUp = mode === 'setup' || mode === 'migrate';
   const creatingPassword = settingUp || recovering;
+  const savingRecoveryCode = creatingPassword && Boolean(newCode);
+  const recoveryHeading = useRef<HTMLHeadingElement>(null);
+  useEffect(() => {
+    if (savingRecoveryCode) recoveryHeading.current?.focus();
+  }, [savingRecoveryCode]);
 
   const switchRecovery = (enabled: boolean) => {
     setPassphrase('');
@@ -79,7 +84,8 @@ export default function AccountVaultGate({ mode, open, recover, retry, logout }:
   return (
     <main className="settings-overlay">
       <section className="settings-modal account-vault-gate">
-        <h2>{recovering ? 'Mesaj kasanı kurtar' : settingUp ? 'Mesaj kasanı oluştur' : 'Mesaj kasanı aç'}</h2>
+        <h2 ref={recoveryHeading} tabIndex={-1}>{savingRecoveryCode ? 'Kurtarma kodunu kaydet' :
+          recovering ? 'Mesaj kasanı kurtar' : settingUp ? 'Kasa parolanı oluştur' : 'Mesaj kasanı aç'}</h2>
         {mode === 'unavailable' ? (
           <>
             <p role="alert">Kasa bilgileri alınamadı.</p>
@@ -87,6 +93,7 @@ export default function AccountVaultGate({ mode, open, recover, retry, logout }:
           </>
         ) : (
           <form onSubmit={submit} className="security-vault-backup">
+            {!savingRecoveryCode && <>
             {recovering ? (
               <p>Başka bir cihazında kasan açıksa <strong>Ayarlar → Şifreli kasa → Kasa erişimi</strong> bölümünden parolanı değiştir. Kurtarma kodun varsa aşağıdan devam et.</p>
             ) : (
@@ -111,13 +118,18 @@ export default function AccountVaultGate({ mode, open, recover, retry, logout }:
               <input className="settings-modern-input" type="password" value={confirmation} onChange={(event) => setConfirmation(event.target.value)}
                 required autoComplete="new-password" disabled={working} />
             </label>}
-            {creatingPassword && newCode && <VaultRecoveryCode code={newCode} confirmed={confirmed} onConfirm={setConfirmed} disabled={working} />}
+            </>}
+            {savingRecoveryCode && <VaultRecoveryCode code={newCode} confirmed={confirmed} onConfirm={setConfirmed} disabled={working} />}
             {recovering && newCode && <p>Kurtarma bitince yeni kodun etkinleşir ve önceki kodun geçersiz olur.</p>}
             {error && <p role="alert">{error}</p>}
             <button className="modern-primary-btn" type="submit" disabled={working || Boolean(creatingPassword && newCode && !confirmed)}>
               {working ? 'Hazırlanıyor…' : creatingPassword && !newCode ? 'Devam et' : recovering ? 'Kasayı kurtar' :
                 settingUp ? 'Kasayı oluştur' : 'Kasayı aç'}
             </button>
+            {savingRecoveryCode && <button className="security-vault-secondary-btn" type="button" disabled={working}
+              onClick={() => { setNewCode(''); setConfirmed(false); setError(''); }}>
+              Parola adımına dön
+            </button>}
           </form>
         )}
         {mode === 'unlock' && <button className="security-vault-secondary-btn" type="button" disabled={working}
