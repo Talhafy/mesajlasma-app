@@ -12,7 +12,6 @@ interface Props {
   isVideoCall: boolean;
   avatarUrl?: string | null;
   localAvatarUrl?: string | null;
-  e2eeLabel?: string | null;
   connectionError: string | null;
   onDeviceError: (error: Error) => void;
   onRetry: () => void;
@@ -31,7 +30,7 @@ function ParticipantRow({ participant, avatarUrl }: { participant: Participant; 
   );
 }
 
-export default function CallSessionContent({ title, isVideoCall, avatarUrl, localAvatarUrl, e2eeLabel, connectionError, onDeviceError, onRetry, onClose }: Props) {
+export default function CallSessionContent({ title, isVideoCall, avatarUrl, localAvatarUrl, connectionError, onDeviceError, onRetry, onClose }: Props) {
   const participants = useParticipants();
   const connectionState = useConnectionState();
   const { isCameraEnabled, isMicrophoneEnabled, isScreenShareEnabled, localParticipant } = useLocalParticipant();
@@ -95,23 +94,7 @@ export default function CallSessionContent({ title, isVideoCall, avatarUrl, loca
         <div className="call-header-kind">
           <CallIcon name={isVideoCall || isCameraEnabled || showVideo ? 'camera' : 'phone'} width="18" height="18" />
           <span>{isVideoCall || isCameraEnabled || showVideo ? 'Görüntülü arama' : 'Sesli arama'}</span>
-          {e2eeLabel && (
-            <span
-              style={{
-                padding: '3px 9px',
-                borderRadius: '999px',
-                background: 'rgba(16, 185, 129, 0.16)',
-                border: '1px solid rgba(16, 185, 129, 0.4)',
-                color: '#a7f3d0',
-                fontSize: '11px',
-                fontWeight: 600,
-                lineHeight: 1.2
-              }}
-              title="RFC 9420 MLS-Exporter ile türetilmiş uçtan uca medya şifreleme anahtarı aktif"
-            >
-              {e2eeLabel}
-            </span>
-          )}
+          {connected && !connectionError && <span className="call-encryption-label">Uçtan uca şifreli</span>}
         </div>
         {showVideo && <div className="call-header-person"><strong>{title}</strong><span>{statusLabel}</span></div>}
         <div className={`call-connection-badge ${connected && hasRemoteParticipant ? 'is-connected' : ''}`}><span />{connected && hasRemoteParticipant ? 'Bağlandı' : 'Görüşme'}</div>
@@ -143,16 +126,13 @@ export default function CallSessionContent({ title, isVideoCall, avatarUrl, loca
           <aside className="call-self-preview" aria-label="Kamera önizlemeniz">
             {localCamera ? <VideoTrack trackRef={localCamera} /> : <div className="call-self-placeholder"><CallAvatar name={localParticipant.name || 'Siz'} src={localAvatarUrl} /><span>Kamera kapalı</span></div>}
             <span className="call-tile-name">Siz{!isMicrophoneEnabled && <CallIcon name="mic-off" width="14" height="14" />}</span>
-            <button
-              type="button"
-              className="call-preview-toggle"
-              title={selfPreviewLabel}
-              aria-label={selfPreviewLabel}
-              onClick={() => setSelfPreviewExpanded((expanded) => !expanded)}
-            >
-              <CallIcon name={showExpandedSelfPreview ? 'collapse' : 'expand'} width="19" height="19" />
-            </button>
           </aside>
+        )}
+        {hasSelfPreview && (
+          <button type="button" className="call-preview-toggle" title={selfPreviewLabel} aria-label={selfPreviewLabel}
+            onClick={() => setSelfPreviewExpanded((expanded) => !expanded)}>
+            <CallIcon name={showExpandedSelfPreview ? 'collapse' : 'expand'} width="19" height="19" />
+          </button>
         )}
       </main>
 

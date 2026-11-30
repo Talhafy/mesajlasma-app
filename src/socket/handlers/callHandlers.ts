@@ -10,7 +10,7 @@
 import { Server, Socket } from 'socket.io';
 import { logger } from '../../config/logger';
 import prisma from '../../db';
-import { requireActiveParticipant } from '../../services/conversationAccess';
+import { isDirectCallBlocked, requireActiveParticipant } from '../../services/conversationAccess';
 import type { SocketUser } from './chatHandlers';
 
 type CallType = 'audio' | 'video';
@@ -154,6 +154,10 @@ export const registerCallSocketHandlers = (
         }
       });
       if (!conversation) {
+        acknowledge?.({ ok: false, error: 'Bu sohbet için çağrı yetkiniz yok.' });
+        return;
+      }
+      if (await isDirectCallBlocked(currentUser.userId, conversation.isGroup, conversation.participants)) {
         acknowledge?.({ ok: false, error: 'Bu sohbet için çağrı yetkiniz yok.' });
         return;
       }

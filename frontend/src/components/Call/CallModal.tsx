@@ -162,7 +162,6 @@ export default function CallModal({ call, title, avatarUrl, localAvatarUrl, onCl
             isVideoCall={call.callType === 'video'}
             avatarUrl={avatarUrl}
             localAvatarUrl={localAvatarUrl}
-            e2eeLabel={`MLS E2EE • Epoch #${call.mlsEpoch}`}
             onClose={onClose}
             connectionError={connectionError}
             onDeviceError={handleError}

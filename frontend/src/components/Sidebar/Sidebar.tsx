@@ -58,6 +58,7 @@ interface SidebarProps {
   typingByConversation: Record<string, string>;
   /** Kullanıcının arama geçmişi listesi */
   callHistory: CallHistoryItem[];
+  onRedial: (call: CallHistoryItem) => void;
   /** Kullanıcının kendi avatarını büyük boyutta görüntülemesini sağlayan fonksiyon */
   onViewOwnAvatar: () => void;
 }
@@ -70,7 +71,7 @@ interface SidebarProps {
 export default function Sidebar({
   currentUser, conversationList, conversationListStatus, onRetryConversations, usersList, activeConversation, selectedUser,
   unreadCounts, isDarkMode, setIsDarkMode, startGroupChat, startChat, setIsGroupModalOpen, setIsSettingsOpen,
-  socketConnectionStatus, onReconnectRealtime, typingByConversation, callHistory, onViewOwnAvatar
+  socketConnectionStatus, onReconnectRealtime, typingByConversation, callHistory, onRedial, onViewOwnAvatar
 }: SidebarProps) {
   // --- DURUM DEĞİŞKENLERİ (STATE) ---
   /** Genel arama kutusuna yazılan arama terimi */
@@ -678,6 +679,7 @@ export default function Sidebar({
                       {directionIcon} {statusText} · {new Date(call.createdAt).toLocaleString('tr-TR', { dateStyle: 'short', timeStyle: 'short' })}
                     </div>
                   </div>
+                  <Button variant="outline" size="small" text="Geri ara" aria-label={`${call.title} · Geri ara`} onClick={() => onRedial(call)} />
                 </div>
               );
             }) : (

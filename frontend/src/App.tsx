@@ -244,6 +244,7 @@ export default function App() {
     callHistory,
     resetCallSession,
     startConversationCall,
+    redial,
     startCallWithUser,
     acceptIncomingCall,
     declineIncomingCall,
@@ -797,7 +798,8 @@ export default function App() {
       : conversationList.find((item) => item.id === conversationId) || groupsList.find((item) => item.id === conversationId);
 
     if (conversation?.isGroup) return conversation.name || fallback || 'Grup görüşmesi';
-    return conversation?.otherUser?.username || selectedUser?.username || fallback || 'Görüşme';
+    return conversation?.otherUser?.username ||
+      (activeConversation?.id === conversationId ? selectedUser?.username : undefined) || fallback || 'Görüşme';
   };
 
   const getCallAvatar = (conversationId: string, callerId?: string) => {
@@ -891,6 +893,7 @@ export default function App() {
           onReconnectRealtime={reconnectRealtime}
           typingByConversation={typingByConversation}
           callHistory={callHistory}
+          onRedial={(call) => void redial(call)}
           onViewOwnAvatar={() => setIsAvatarViewerOpen(true)}
         />
       )}
@@ -1001,7 +1004,8 @@ export default function App() {
           <CallModal
             key={activeCall.callId}
             call={activeCall}
-            title={getCallTitle(activeCall.conversationId, activeCall.conversation?.name)}
+            title={getCallTitle(activeCall.conversationId,
+              activeCall.conversation?.name || callHistory.find(({ callId }) => callId === activeCall.callId)?.title)}
             avatarUrl={getCallAvatar(activeCall.conversationId)}
             localAvatarUrl={currentUser?.avatarUrl}
             onClose={closeActiveCall}

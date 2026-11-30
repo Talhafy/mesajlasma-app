@@ -13,7 +13,7 @@ import { validateRequest } from '../middleware/validateRequest';
 import { logger } from '../config/logger';
 import { chatSchemas } from '../validation/schemas';
 import { getAuthenticatedUserId as getUserId } from '../utils/request';
-import { requireActiveParticipant } from '../services/conversationAccess';
+import { isDirectCallBlocked, requireActiveParticipant } from '../services/conversationAccess';
 import prisma from '../db';
 import {
   createConversationCallToken,
@@ -61,6 +61,9 @@ router.post('/calls/token', validateRequest({ body: chatSchemas.callToken }), as
       where: { conversationId, isActive: true },
       select: { userId: true }
     });
+    if (await isDirectCallBlocked(userId, membership.conversation.isGroup, participants)) {
+      return res.status(403).json({ error: 'Bu görüşmeye katılma yetkiniz yok.', code: 'USER_BLOCKED' });
+    }
     // LiveKit token yalnızca bu konuşma/callId için üretilen oda adına geçerlidir.
     const livekit = await createConversationCallToken({
       conversationId,

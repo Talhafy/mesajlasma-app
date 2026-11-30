@@ -13,6 +13,7 @@
 .call-session:fullscreen { width: 100vw; height: 100dvh; }
 .call-header { position: absolute; inset: 0 0 auto; height: 90px; padding: 28px 36px; display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; z-index: 3; pointer-events: none; }
 .call-header-kind { display: flex; align-items: center; gap: 10px; font-size: 13px; color: #a9b1ad; letter-spacing: .02em; }
+.call-encryption-label { color: #a7f3d0; font-size: 11px; white-space: nowrap; }
 .call-connection-badge { display: flex; align-items: center; gap: 8px; padding: 7px 11px; margin-top: -5px; border: 1px solid #ffffff0d; border-radius: 20px; font-size: 11px; color: #a9b1ad; }
 .call-connection-badge > span { width: 5px; height: 5px; background: #85918b; border-radius: 50%; }
 .call-connection-badge.is-connected > span { background: #4fd9a0; box-shadow: 0 0 8px #4fd9a033; }
@@ -93,9 +94,9 @@
 .call-self-placeholder .call-profile { width: 52px; height: 52px; font-size: 20px; }
 .call-preview-toggle {
   position: absolute;
-  top: 8px;
-  right: 8px;
-  z-index: 2;
+  top: 84px;
+  right: var(--call-preview-right);
+  z-index: 3;
   display: grid;
   place-items: center;
   width: 38px;
@@ -119,7 +120,6 @@
   box-shadow: none;
 }
 .is-self-expanded .call-self-preview video { object-fit: contain; }
-.is-self-expanded .call-preview-toggle { top: 84px; right: var(--call-preview-right); }
 .is-self-expanded > .call-video-grid.is-group {
   padding: 0;
   gap: 2px;
@@ -157,6 +157,7 @@
 @media (max-width: 640px) {
   .call-header { padding: 24px 20px; height: 78px; }
   .call-header-kind { font-size: 11px; gap: 7px; }
+  .call-header-kind { flex-wrap: wrap; }
   .call-header-person { top: 70px; max-width: 80%; }
   .call-connection-badge { font-size: 10px; }
   .call-person { inset: 70px 20px 0; padding-bottom: 80px; }

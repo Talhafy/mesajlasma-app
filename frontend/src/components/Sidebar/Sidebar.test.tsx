@@ -28,6 +28,7 @@ const props = () => ({
   onRetryConversations: vi.fn(),
   typingByConversation: {},
   callHistory: [],
+  onRedial: vi.fn(),
   onViewOwnAvatar: vi.fn()
 } satisfies ComponentProps<typeof Sidebar>);
 

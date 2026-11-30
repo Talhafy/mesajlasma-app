@@ -90,7 +90,8 @@ export function useCallManager({
       : conversationListRef.current.find((item) => item.id === conversationId) || groupsListRef.current.find((item) => item.id === conversationId);
 
     if (conversation?.isGroup) return conversation.name || fallback || 'Grup görüşmesi';
-    return conversation?.otherUser?.username || selectedUserRef.current?.username || fallback || 'Görüşme';
+    return conversation?.otherUser?.username ||
+      (activeConversationRef.current?.id === conversationId ? selectedUserRef.current?.username : undefined) || fallback || 'Görüşme';
   };
 
   const rememberCall = (entry: CallHistoryItem) => {
@@ -222,17 +223,19 @@ export function useCallManager({
     };
   }, [socket]);
 
-  const startConversationCall = async (callType: CallType) => {
-    if (!activeConversation?.id) return;
+  const startingCall = useRef(false);
+  const startCallForConversation = async (conversationId: string, callType: CallType, title: string) => {
+    if (startingCall.current || activeCallRef.current || incomingCallRef.current) return;
+    startingCall.current = true;
     const callId = crypto.randomUUID();
 
     try {
-      const nextCall = await createCallConnection(activeConversation.id, callId, callType);
+      const nextCall = await createCallConnection(conversationId, callId, callType);
       await inviteToCall(nextCall);
       rememberCall({
         callId,
-        conversationId: activeConversation.id,
-        title: getCallTitle(activeConversation.id, activeConversation.name),
+        conversationId,
+        title,
         callType,
         direction: 'outgoing',
         status: 'started',
@@ -241,26 +244,22 @@ export function useCallManager({
       setActiveCall(nextCall);
     } catch (error) {
       showCallError(error);
+    } finally {
+      startingCall.current = false;
     }
   };
+
+  const startConversationCall = (callType: CallType) => {
+    if (!activeConversation?.id) return;
+    return startCallForConversation(activeConversation.id, callType,
+      getCallTitle(activeConversation.id, activeConversation.name));
+  };
+  const redial = (call: CallHistoryItem) => startCallForConversation(call.conversationId, call.callType, call.title);
 
   const startCallWithUser = async (targetUser: User, callType: CallType) => {
     try {
       const res = await api.post('/conversations/direct', { targetUserId: targetUser.id });
-      const conversation = res.data;
-      const callId = crypto.randomUUID();
-      const nextCall = await createCallConnection(conversation.id, callId, callType);
-      await inviteToCall(nextCall);
-      rememberCall({
-        callId,
-        conversationId: conversation.id,
-        title: targetUser.username,
-        callType,
-        direction: 'outgoing',
-        status: 'started',
-        createdAt: new Date().toISOString()
-      });
-      setActiveCall(nextCall);
+      await startCallForConversation(res.data.id, callType, targetUser.username);
     } catch (error) {
       showCallError(error);
     }
@@ -301,6 +300,7 @@ export function useCallManager({
     resetCallSession,
     setActiveCall,
     startConversationCall,
+    redial,
     startCallWithUser,
     acceptIncomingCall,
     declineIncomingCall,

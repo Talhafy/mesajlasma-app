@@ -20,6 +20,24 @@ import { AppError } from '../errors/AppError';
 /** Veritabanı transaction istemcisi veya ana prisma örneği tipi */
 type ConversationAccessClient = Pick<Prisma.TransactionClient, 'participant'>;
 
+export const isDirectCallBlocked = async (
+  userId: string,
+  isGroup: boolean,
+  participants: { userId: string }[]
+) => {
+  if (isGroup) return false;
+  const peer = participants.find((participant) => participant.userId !== userId);
+  if (!peer) return false;
+  const block = await prisma.blockedUser.findFirst({
+    where: { OR: [
+      { userId, blockedId: peer.userId },
+      { userId: peer.userId, blockedId: userId }
+    ] },
+    select: { userId: true }
+  });
+  return Boolean(block);
+};
+
 /**
  * Katılımcı kaydını veritabanından ilişkili verileriyle (User & Conversation) sorgulayan dahili yardımcı fonksiyon.
  */
