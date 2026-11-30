@@ -518,7 +518,7 @@ body.dark-theme .error-alert {
   font-size: 15.5px;
   font-weight: 700;
   font-family: inherit;
-  background: linear-gradient(135deg, #f97316 0%, #ea580c 100%);
+  background: linear-gradient(135deg, var(--action-bg) 0%, var(--action-hover) 100%);
   color: #ffffff;
   border: none;
   border-radius: 10px;

@@ -1,25 +1,25 @@
-import { useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { api } from '../../api/httpClient';
 import './Sidebar.css';
 import type { User, Conversation, Message } from '../../types/chat';
 import Button from '../UI/Button';
+import MessageSearchSnippet from '../UI/MessageSearchSnippet';
 import { getMessagePreview, isDeletedForEveryoneMessage, isPendingMessageDecryption, isVideoMessage } from '../ChatArea/chatTimeline';
 import { decryptMessageList } from '../../crypto/mlsClient';
 import { searchLocalMessages } from '../../crypto/vault';
+import { stillVisible, useExpiryClock } from '../../hooks/useExpiryClock';
+import type { CallHistoryItem } from '../../hooks/useCallManager';
+
+const formatConversationTime = (value: string) => {
+  const date = new Date(value);
+  return date.toDateString() === new Date().toDateString()
+    ? date.toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' })
+    : date.toLocaleDateString('tr-TR', { day: 'numeric', month: 'short' });
+};
 
 /**
  * Arama geçmişi kaydının veri yapısını tanımlayan arayüz.
  */
-interface CallHistoryItem {
-  callId: string;
-  conversationId: string;
-  title: string;
-  callType: 'audio' | 'video';
-  direction: 'incoming' | 'outgoing';
-  status: 'started' | 'accepted' | 'declined' | 'missed' | 'ended';
-  createdAt: string;
-}
-
 /**
  * Sidebar bileşenine iletilen prop'ların tip tanımlamaları.
  */
@@ -28,6 +28,8 @@ interface SidebarProps {
   currentUser: User;
   /** Kullanıcının dahil olduğu sohbet/grup listesi */
   conversationList: Conversation[];
+  conversationListStatus: 'loading' | 'ready' | 'error';
+  onRetryConversations: () => void;
   /** Mesajlaşmaya hazır kullanıcıların listesi */
   usersList: User[];
   /** O anda açık olan sohbet nesnesi */
@@ -66,7 +68,7 @@ interface SidebarProps {
  * yıldızlı mesajlar paneli ve sol navigasyon şeridini barındırır.
  */
 export default function Sidebar({
-  currentUser, conversationList, usersList, activeConversation, selectedUser,
+  currentUser, conversationList, conversationListStatus, onRetryConversations, usersList, activeConversation, selectedUser,
   unreadCounts, isDarkMode, setIsDarkMode, startGroupChat, startChat, setIsGroupModalOpen, setIsSettingsOpen,
   socketConnectionStatus, onReconnectRealtime, typingByConversation, callHistory, onViewOwnAvatar
 }: SidebarProps) {
@@ -78,6 +80,19 @@ export default function Sidebar({
   /** Mesaj arama isteğinin devam edip etmediği durumu */
   const [isSearching, setIsSearching] = useState(false);
   const searchRequestIdRef = useRef(0);
+  const searchTimer = useRef<number | undefined>(undefined);
+  useEffect(() => () => {
+    searchRequestIdRef.current += 1;
+    window.clearTimeout(searchTimer.current);
+  }, []);
+  const [unreadOnly, setUnreadOnly] = useState(false);
+  const [searchFailed, setSearchFailed] = useState(false);
+  const listRef = useRef<HTMLDivElement>(null);
+  const listPosition = useRef(0);
+  const chatVisible = Boolean(activeConversation || selectedUser);
+  useLayoutEffect(() => {
+    if (!chatVisible && listRef.current) listRef.current.scrollTop = listPosition.current;
+  }, [chatVisible]);
   /** Görünümün 'Arşivlenen Sohbetler' modunda olup olmadığı */
   const [isArchiveView, setIsArchiveView] = useState(false);
   /** Görünümün 'Kayıtlı Kullanıcılar / Rehber' modunda olup olmadığı */
@@ -86,8 +101,6 @@ export default function Sidebar({
   const [isCallsView, setIsCallsView] = useState(false);
   /** Üç nokta (sağ üst) açılır menüsünün açık/kapalı durumu */
   const [isSidebarMenuOpen, setIsSidebarMenuOpen] = useState(false);
-  /** Rehber hızlı açılır paneli durumu */
-  const [isContactsPanelOpen, setIsContactsPanelOpen] = useState(false);
   /** Rehber içi kullanıcı arama terimi */
   const [contactsSearchTerm, setContactsSearchTerm] = useState('');
   /** Yıldızlı mesajlar panelinin görünürlük durumu */
@@ -100,8 +113,12 @@ export default function Sidebar({
     const cutoff = conversationList.find((conversation) => conversation.id === message.conversationId)?.historyClearedAt;
     return !cutoff || Boolean(message.createdAt && message.createdAt > cutoff);
   };
-  const visibleStarredMessages = starredMessages.filter(visibleInHistory);
-  const visibleMessageResults = messageResults.filter(visibleInHistory);
+  const now = useExpiryClock([...messageResults, ...starredMessages]);
+  const visibleStarredMessages = starredMessages.filter((msg) => stillVisible(msg, now) && visibleInHistory(msg));
+  const visibleMessageResults = messageResults.filter((msg) => stillVisible(msg, now) && visibleInHistory(msg)).flatMap((message) => {
+    const conversation = conversationList.find((item) => item.id === message.conversationId);
+    return conversation ? [{ ...message, conversation }] : [];
+  });
 
   // Tema renk token'ları
   const panelBg = isDarkMode ? '#202c33' : '#f0f2f5';
@@ -111,16 +128,17 @@ export default function Sidebar({
   const isReconnecting = socketConnectionStatus === 'reconnecting';
   
   // Arama metni 2 karakter veya üzerindeyse "Global Arama Modu" aktifleşir
-  const isGlobalSearchActive = searchTerm.trim().length >= 2;
+  const isGlobalSearchActive = !isContactsListView && !isCallsView && searchTerm.trim().length >= 2;
 
   /**
    * Genel arama çubuğundaki girdi değiştiğinde mesaj ve kullanıcı araması yapar.
    */
-  const handleSearchChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const val = e.target.value;
+  const handleSearchChange = (val: string) => {
     const cleanTerm = val.trim();
     const requestId = ++searchRequestIdRef.current;
+    window.clearTimeout(searchTimer.current);
     setSearchTerm(val);
+    setSearchFailed(false);
 
     if (cleanTerm.length < 2) {
       setMessageResults([]);
@@ -129,13 +147,11 @@ export default function Sidebar({
     }
 
     setIsSearching(true);
-    try {
-      const localHits = await searchLocalMessages(currentUser.id, cleanTerm);
+    searchTimer.current = window.setTimeout(() => void searchLocalMessages(currentUser.id, cleanTerm).then((localHits) => {
       if (requestId !== searchRequestIdRef.current) return;
       const mergedById = new Map<string, Message>();
       for (const localMsg of localHits) {
         if (!mergedById.has(localMsg.id)) {
-          const matchingConv = conversationList.find((c) => c.id === localMsg.conversationId);
           mergedById.set(localMsg.id, {
             id: localMsg.id,
             conversationId: localMsg.conversationId,
@@ -143,24 +159,24 @@ export default function Sidebar({
             sender: localMsg.senderUsername ? { username: localMsg.senderUsername } : undefined,
             content: localMsg.content,
             createdAt: localMsg.createdAt,
+            expiresAt: localMsg.expiresAt ?? undefined,
             protocolVersion: localMsg.protocolVersion,
             epoch: localMsg.epoch,
             fileKey: localMsg.fileKey || undefined,
             fileType: localMsg.fileType || undefined,
-            fileName: localMsg.fileName || undefined,
-            conversation: matchingConv
+            fileName: localMsg.fileName || undefined
           });
         }
       }
 
       setMessageResults(Array.from(mergedById.values()));
-    } catch (error) {
+    }).catch(() => {
       if (requestId !== searchRequestIdRef.current) return;
       setMessageResults([]);
-      console.error('Global arama hatası:', error);
-    } finally {
+      setSearchFailed(true);
+    }).finally(() => {
       if (requestId === searchRequestIdRef.current) setIsSearching(false);
-    }
+    }), 140);
   };
 
   /**
@@ -168,6 +184,7 @@ export default function Sidebar({
    */
   const handleMessageClick = (msg: Message) => {
     if (!msg.conversation) return;
+    void handleSearchChange('');
     if (msg.conversation.isGroup) {
       startGroupChat(msg.conversation, msg.id);
     } else {
@@ -261,7 +278,8 @@ export default function Sidebar({
 
   // Ana listede gösterilecek sohbetlerin filtrelenmesi
   const filteredConversations = conversationList.filter((conversation) => {
-    if (conversation.isArchived !== isArchiveView) return false;
+    if (Boolean(conversation.isArchived) !== isArchiveView) return false;
+    if (unreadOnly && !unreadCounts[getUnreadKey(conversation)]) return false;
     
     // Birebir konuşmalarda mesaj yoksa ve şu an aktif seçili konuşma değilse listede gösterme
     if (!conversation.isGroup && !conversation.lastMessage && activeConversation?.id !== conversation.id) {
@@ -276,6 +294,9 @@ export default function Sidebar({
   const filteredContactUsers = usersList.filter(user => user.username.toLowerCase().includes(contactsSearchTerm.toLowerCase()));
   
   const normalizedSearch = searchTerm.trim().toLocaleLowerCase('tr-TR');
+  const searchConversations = isGlobalSearchActive
+    ? conversationList.filter((conversation) => getConversationTitle(conversation)?.toLocaleLowerCase('tr-TR').includes(normalizedSearch))
+    : [];
   const searchUserResults = isGlobalSearchActive
     ? usersList.filter((user) => user.username.toLocaleLowerCase('tr-TR').includes(normalizedSearch)).slice(0, 20)
     : [];
@@ -283,7 +304,6 @@ export default function Sidebar({
   /** Yıldızlı mesajlar panelini açar ve kayıtlı mesajları yükler */
   const openStarredMessages = async () => {
     setIsSidebarMenuOpen(false);
-    setIsContactsPanelOpen(false);
     setIsStarredPanelOpen(true);
     setIsLoadingStarred(true);
     try {
@@ -299,10 +319,11 @@ export default function Sidebar({
 
   /** Kayıtlı kullanıcılar (Rehber) görünümünü açar */
   const openContactsPanel = () => {
+    void handleSearchChange('');
+    setContactsSearchTerm('');
     setIsContactsListView(true);
     setIsArchiveView(false);
     setIsCallsView(false);
-    setIsContactsPanelOpen(false);
     setIsSidebarMenuOpen(false);
     setIsStarredPanelOpen(false);
   };
@@ -311,7 +332,6 @@ export default function Sidebar({
   const openGroupCreator = () => {
     setIsGroupModalOpen(true);
     setIsSidebarMenuOpen(false);
-    setIsContactsPanelOpen(false);
     setIsContactsListView(false);
     setIsCallsView(false);
     setIsArchiveView(false);
@@ -321,7 +341,8 @@ export default function Sidebar({
   /** Rehberdeki bir kullanıcıyla sohbet başlatır */
   const startContactChat = (user: User) => {
     startChat(user);
-    setIsContactsPanelOpen(false);
+    setIsContactsListView(false);
+    void handleSearchChange('');
     setIsStarredPanelOpen(false);
     setContactsSearchTerm('');
   };
@@ -331,20 +352,26 @@ export default function Sidebar({
    */
   const renderConversationRow = (conversation: Conversation) => {
     const otherUser = conversation.otherUser;
-    const unreadKey = conversation.isGroup ? conversation.id : otherUser?.id || conversation.id;
+    const unreadKey = getUnreadKey(conversation);
     const preview = getConversationPreview(conversation);
     // Biri yazarken son mesaj önizlemesi geçici olarak turuncu "yazıyor..." metnine dönüşür
     const typingUsername = typingByConversation[conversation.id];
 
     return (
-      <div
+      <button
+        type="button"
         key={conversation.id}
-        className={`user-item ${activeConversation?.id === conversation.id ? 'active' : ''}`}
-        onClick={() => conversation.isGroup ? startGroupChat(conversation) : otherUser && startChat(otherUser)}
+        className={`user-item sidebar-row-button sidebar-chat-row ${activeConversation?.id === conversation.id ? 'active' : ''}`}
+        aria-current={activeConversation?.id === conversation.id ? 'true' : undefined}
+        onClick={() => {
+          if (isGlobalSearchActive) void handleSearchChange('');
+          if (conversation.isGroup) startGroupChat(conversation);
+          else if (otherUser) startChat(otherUser);
+        }}
         style={{ color: textColor, opacity: conversation.isArchived ? 0.85 : 1 }}
       >
         {/* Avatar ve Çevrimiçi Durum İndikatörü */}
-        <div className="avatar-small" style={{ background: '#f97316', color: 'white', position: 'relative', overflow: 'visible' }}>
+        <span className="avatar-small" style={{ background: 'var(--action-bg)', color: 'white', position: 'relative', overflow: 'visible' }}>
           {conversation.isGroup && conversation.avatarUrl
             ? <img src={conversation.avatarUrl} alt="" style={{ width: '100%', height: '100%', borderRadius: '50%', objectFit: 'cover' }} />
             : otherUser?.avatarUrl
@@ -353,30 +380,38 @@ export default function Sidebar({
           {!conversation.isGroup && otherUser?.isOnline && (
             <span style={{ position: 'absolute', right: '-1px', bottom: '1px', width: '11px', height: '11px', borderRadius: '50%', background: '#25d366', border: `2px solid ${panelBg}` }} />
           )}
-        </div>
+        </span>
 
         {/* İsim ve Son Mesaj Önizlemesi */}
-        <div className="user-info">
+        <span className="user-info">
           <span className="user-name">
             {conversation.isPinned ? '📌 ' : ''}{conversation.isMuted ? '🔕 ' : ''}{getConversationTitle(conversation)}
           </span>
-          <div style={{ fontSize: '12px', color: typingUsername ? '#f97316' : iconColor, fontWeight: typingUsername ? 700 : 400, marginTop: '3px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', width: '100%' }}>
+          <span className="sidebar-message-preview" style={{ color: typingUsername ? 'var(--focus-color)' : iconColor, fontWeight: typingUsername ? 700 : 400 }}>
             {typingUsername ? `${typingUsername} yazıyor...` : preview}
-          </div>
-        </div>
+          </span>
+        </span>
 
         {/* Okunmamış Mesaj Rozeti */}
-        {unreadCounts[unreadKey] > 0 && (
-          <span style={{ background: '#f97316', color: 'white', padding: '2px 8px', borderRadius: '999px', fontSize: '12px', marginLeft: 'auto', flexShrink: 0 }}>
-            {unreadCounts[unreadKey]}
-          </span>
-        )}
-      </div>
+        <span className="sidebar-row-meta">
+          {conversation.lastMessage?.createdAt && (
+            <time dateTime={conversation.lastMessage.createdAt}>
+              {formatConversationTime(conversation.lastMessage.createdAt)}
+            </time>
+          )}
+          {unreadCounts[unreadKey] > 0 && <span className="sidebar-unread-badge" aria-label={`${unreadCounts[unreadKey]} okunmamış mesaj`}>{unreadCounts[unreadKey]}</span>}
+        </span>
+      </button>
     );
   };
 
   return (
-    <div className="sidebar" style={{ position: 'relative', display: 'flex', flexDirection: 'row', height: '100%', background: isDarkMode ? '#111b21' : '#ffffff' }}>
+    <div className="sidebar" data-theme={isDarkMode ? 'dark' : 'light'} onKeyDown={(event) => {
+      if (event.key !== 'Escape') return;
+      if (isStarredPanelOpen) setIsStarredPanelOpen(false);
+      else if (isSidebarMenuOpen) setIsSidebarMenuOpen(false);
+      else if (searchTerm) handleSearchChange('');
+    }} style={{ position: 'relative', display: 'flex', flexDirection: 'row', height: '100%', background: isDarkMode ? '#111b21' : '#ffffff' }}>
       {/* --- EN SOL NAVİGASYON ŞERİDİ (DAR ŞERİT) --- */}
       <div style={{ width: '58px', flexShrink: 0, background: panelBg, borderRight: `1px solid ${borderColor}`, display: 'flex', flexDirection: 'column', alignItems: 'center', padding: '12px 8px', boxSizing: 'border-box', gap: '10px' }}>
         {/* Kullanıcının Kendi Profil Resmi / Baş Harfi */}
@@ -421,16 +456,31 @@ export default function Sidebar({
       {/* Üst Header Alanı (Başlık, Tema Değiştirici ve Menü) */}
       <div className="sidebar-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '15px 12px', background: panelBg, borderBottom: `1px solid ${borderColor}`, minWidth: 0 }}>
         <h2 
-          title={isContactsListView ? 'Kayıtlı Kullanıcılar' : isCallsView ? 'Aramalar' : isArchiveView ? 'Arşiv' : 'Sohbetler'}
+          title={isContactsListView ? 'Kişiler' : isCallsView ? 'Aramalar' : isArchiveView ? 'Arşiv' : 'Sohbetler'}
           style={{ margin: 0, fontSize: '18px', color: textColor, fontWeight: 'bold', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0, flex: 1, marginRight: '8px' }}
         >
-          {isContactsListView ? 'Kayıtlı Kullanıcılar' : isCallsView ? 'Aramalar' : isArchiveView ? 'Arşiv' : 'Sohbetler'}
+          {isContactsListView ? 'Kişiler' : isCallsView ? 'Aramalar' : isArchiveView ? 'Arşiv' : 'Sohbetler'}
         </h2>
 
         <div style={{ display: 'flex', gap: '4px' }}>
           {/* Ana Görünüme Geri Dönüş Butonu */}
           {(isArchiveView || isContactsListView || isCallsView) && (
             <Button variant="icon" onClick={() => { setIsArchiveView(false); setIsContactsListView(false); setIsCallsView(false); }} title="Sohbetlere dön" aria-label="Sohbetlere dön" style={{ color: iconColor }} icon={<span style={{ fontSize: '20px' }}>←</span>} />
+          )}
+
+          {!isArchiveView && !isContactsListView && !isCallsView && (
+            <Button
+              variant="icon"
+              onClick={openContactsPanel}
+              title="Sohbet başlat"
+              aria-label="Sohbet başlat"
+              style={{ color: iconColor }}
+              icon={(
+                <svg aria-hidden="true" viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M20 15a2 2 0 0 1-2 2H9l-5 4V6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2zM12 7v7m-3.5-3.5h7" />
+                </svg>
+              )}
+            />
           )}
 
           {/* Aydınlık / Karanlık Mod Değiştirme Butonu */}
@@ -452,8 +502,9 @@ export default function Sidebar({
             <Button
               variant="icon"
               onClick={() => setIsSidebarMenuOpen((previous) => !previous)}
-              title="Sidebar seçenekleri"
-              aria-label="Sidebar seçenekleri"
+              title="Sohbet listesi seçenekleri"
+              aria-label="Sohbet listesi seçenekleri"
+              aria-expanded={isSidebarMenuOpen}
               style={{ color: iconColor }}
               icon={<svg viewBox="0 0 24 24" width="24" height="24" fill="currentColor"><path d="M12 8a2 2 0 1 0 0-4 2 2 0 0 0 0 4zm0 2a2 2 0 1 0 0 4 2 2 0 0 0 0-4zm0 6a2 2 0 1 0 0 4 2 2 0 0 0 0-4z"></path></svg>}
             />
@@ -461,9 +512,8 @@ export default function Sidebar({
               <>
                 <div style={{ position: 'fixed', inset: 0, zIndex: 90 }} onClick={() => setIsSidebarMenuOpen(false)} />
                 <div className="dropdown-menu" style={{ right: 0, top: '42px', width: '220px', color: textColor }}>
-                  <button className="msg-dropdown-btn" onClick={openContactsPanel}>👤 Kayıtlı kullanıcılar</button>
-                  <button className="msg-dropdown-btn" onClick={openGroupCreator}>👥 Yeni grup kur</button>
-                  <button className="msg-dropdown-btn" onClick={openStarredMessages}>⭐ Yıldızlı mesajlar</button>
+                  <button type="button" className="msg-dropdown-btn" onClick={openGroupCreator}><span aria-hidden="true">👥</span> Yeni grup kur</button>
+                  <button type="button" className="msg-dropdown-btn" onClick={openStarredMessages}>⭐ Yıldızlı mesajlar</button>
                 </div>
               </>
             )}
@@ -475,14 +525,12 @@ export default function Sidebar({
       {socketConnectionStatus !== 'connected' && (
         <div style={{ margin: '10px', padding: '10px 12px', borderRadius: '10px', background: isDarkMode ? '#3b2f12' : '#fff4d6', border: `1px solid ${isDarkMode ? '#7a5b14' : '#ffd36a'}`, color: textColor, fontSize: '12px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px' }}>
           <span>{isReconnecting ? 'Yenileniyor... Anlık bağlantı yeniden kuruluyor.' : socketConnectionStatus === 'inactive' ? 'Uzun süre işlem yapılmadı. Anlık bağlantı kapandı.' : 'Bağlantı koptu. Anlık bildirimler durdu.'}</span>
-          <button onClick={onReconnectRealtime} disabled={isReconnecting} style={{ border: 'none', borderRadius: '999px', padding: '6px 10px', background: '#f97316', color: 'white', cursor: isReconnecting ? 'default' : 'pointer', fontWeight: 700, whiteSpace: 'nowrap', opacity: isReconnecting ? 0.65 : 1 }}>
-            Bağlan
-          </button>
+          <Button size="small" text="Bağlan" onClick={onReconnectRealtime} disabled={isReconnecting} />
         </div>
       )}
 
       {/* Arama Input Alanı */}
-      <div className="sidebar-search" style={{ padding: '12px 16px', borderBottom: `1px solid ${borderColor}`, background: isDarkMode ? '#111b21' : '#ffffff' }}>
+      {!isContactsListView && !isCallsView && <div className="sidebar-search">
         <div style={{ position: 'relative', display: 'flex', alignItems: 'center', width: '100%' }}>
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" style={{ position: 'absolute', left: '12px', color: iconColor, opacity: 0.6, pointerEvents: 'none' }}>
             <circle cx="11" cy="11" r="8"></circle>
@@ -491,65 +539,32 @@ export default function Sidebar({
           <input
             type="text"
             className="global-search-input"
-            placeholder="Sohbet veya mesaj ara..."
+            placeholder="Ara veya sohbet başlat"
+            aria-label="Sohbet, kişi veya mesaj ara"
             value={searchTerm}
-            onChange={handleSearchChange}
+            onChange={(event) => void handleSearchChange(event.target.value)}
           />
           {searchTerm && (
             <button
-              onClick={() => { void handleSearchChange({ target: { value: '' } } as React.ChangeEvent<HTMLInputElement>); }}
+              onClick={() => void handleSearchChange('')}
               style={{ position: 'absolute', right: '12px', background: 'none', border: 'none', cursor: 'pointer', color: iconColor, opacity: 0.7, fontSize: '14px', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '4px' }}
               title="Aramayı temizle"
+              aria-label="Aramayı temizle"
             >
               ✕
             </button>
           )}
         </div>
-      </div>
+      </div>}
 
-      {/* Hızlı Rehber Paneli Drawer */}
-      {isContactsPanelOpen && (
-        <div style={{ position: 'absolute', top: '76px', left: '12px', right: '12px', maxHeight: '70vh', zIndex: 120, background: isDarkMode ? '#202c33' : '#ffffff', border: `1px solid ${borderColor}`, borderRadius: '16px', boxShadow: '0 18px 55px rgba(0,0,0,0.32)', overflow: 'hidden', color: textColor }}>
-          <div style={{ padding: '14px', borderBottom: `1px solid ${borderColor}`, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px' }}>
-            <div>
-              <div style={{ color: '#f97316', fontSize: '12px', fontWeight: 800 }}>Kişi rehberi</div>
-              <h3 style={{ margin: '2px 0 0', fontSize: '17px' }}>Kayıtlı kullanıcılar</h3>
-            </div>
-            <button onClick={() => setIsContactsPanelOpen(false)} style={{ border: 'none', background: panelBg, color: iconColor, width: '32px', height: '32px', borderRadius: '50%', cursor: 'pointer' }}>×</button>
-          </div>
-
-          <div style={{ padding: '12px', display: 'flex', gap: '8px', borderBottom: `1px solid ${borderColor}` }}>
-            <button onClick={openGroupCreator} style={{ border: 'none', background: '#f97316', color: 'white', borderRadius: '10px', padding: '9px 11px', cursor: 'pointer', fontWeight: 700, whiteSpace: 'nowrap' }}>
-              Yeni grup
-            </button>
-            <input
-              value={contactsSearchTerm}
-              onChange={(event) => setContactsSearchTerm(event.target.value)}
-              placeholder="Kullanıcı ara..."
-              autoFocus
-              style={{ flex: 1, minWidth: 0, padding: '9px 11px', borderRadius: '10px', border: `1px solid ${borderColor}`, background: panelBg, color: textColor, outline: 'none' }}
-            />
-          </div>
-
-          <div style={{ maxHeight: 'calc(70vh - 125px)', overflowY: 'auto' }}>
-            {filteredContactUsers.length > 0 ? filteredContactUsers.map((user) => (
-              <div key={user.id} className={`user-item ${selectedUser?.id === user.id ? 'active' : ''}`} onClick={() => startContactChat(user)} style={{ color: textColor, cursor: 'pointer' }}>
-                <div className="avatar-small" style={{ position: 'relative', overflow: 'visible' }}>
-                  {user.avatarUrl ? <img src={user.avatarUrl} alt="" style={{ width: '100%', height: '100%', borderRadius: '50%', objectFit: 'cover' }} /> : user.username.charAt(0).toUpperCase()}
-                  {user.isOnline && <span style={{ position: 'absolute', right: '-1px', bottom: '1px', width: '11px', height: '11px', borderRadius: '50%', background: '#25d366', border: `2px solid ${panelBg}` }} />}
-                </div>
-                <div className="user-info">
-                  <span className="user-name">{user.username}</span>
-                  <div style={{ fontSize: '12px', color: iconColor, marginTop: '3px' }}>{user.isOnline ? 'Çevrimiçi' : 'Sohbet başlat'}</div>
-                </div>
-                <button onClick={(event) => { event.stopPropagation(); startContactChat(user); }} style={{ border: 'none', background: '#f97316', color: 'white', borderRadius: '999px', padding: '6px 10px', fontSize: '12px', fontWeight: 700, cursor: 'pointer', marginLeft: 'auto' }}>
-                  Sohbet başlat
-                </button>
-              </div>
-            )) : (
-              <div style={{ padding: '18px', textAlign: 'center', color: iconColor, fontSize: '13px' }}>Kullanıcı bulunamadı.</div>
-            )}
-          </div>
+      {!isContactsListView && !isCallsView && !isGlobalSearchActive && (
+        <div className="sidebar-list-actions" role="group" aria-label="Sohbet filtreleri">
+          <button type="button" className="sidebar-filter-button" aria-pressed={!unreadOnly} onClick={() => setUnreadOnly(false)}>
+            Tümü
+          </button>
+          <button type="button" className="sidebar-filter-button" aria-pressed={unreadOnly} onClick={() => setUnreadOnly(true)}>
+            Okunmamışlar
+          </button>
         </div>
       )}
 
@@ -561,7 +576,7 @@ export default function Sidebar({
               <div style={{ color: '#f97316', fontSize: '12px', fontWeight: 800 }}>Yıldızlı mesajlar</div>
               <h3 style={{ margin: '2px 0 0', fontSize: '17px' }}>Kaydedilenler</h3>
             </div>
-            <button onClick={() => setIsStarredPanelOpen(false)} style={{ border: 'none', background: panelBg, color: iconColor, width: '32px', height: '32px', borderRadius: '50%', cursor: 'pointer' }}>x</button>
+            <button type="button" aria-label="Yıldızlı mesajları kapat" onClick={() => setIsStarredPanelOpen(false)} style={{ border: 'none', background: panelBg, color: iconColor, width: '32px', height: '32px', borderRadius: '50%', cursor: 'pointer' }}>✕</button>
           </div>
 
           <div style={{ maxHeight: 'calc(72vh - 58px)', overflowY: 'auto' }}>
@@ -569,12 +584,12 @@ export default function Sidebar({
               <div style={{ padding: '18px', textAlign: 'center', color: iconColor, fontSize: '13px' }}>Yıldızlı mesajlar yükleniyor...</div>
             ) : visibleStarredMessages.length > 0 ? (
               visibleStarredMessages.map((msg) => (
-                <div key={msg.id} onClick={() => { handleMessageClick(msg); setIsStarredPanelOpen(false); }} className="user-item" style={{ flexDirection: 'column', alignItems: 'flex-start', padding: '12px 15px', borderBottom: `1px solid ${borderColor}`, cursor: 'pointer', color: textColor }}>
-                  <div style={{ fontSize: '12px', color: iconColor, marginBottom: '5px', width: '100%', display: 'flex', justifyContent: 'space-between', gap: '10px' }}>
+                <button type="button" key={msg.id} onClick={() => { handleMessageClick(msg); setIsStarredPanelOpen(false); }} className="user-item sidebar-row-button sidebar-search-result" style={{ color: textColor }}>
+                  <span style={{ fontSize: '12px', color: iconColor, marginBottom: '5px', width: '100%', display: 'flex', justifyContent: 'space-between', gap: '10px' }}>
                     <strong style={{ color: textColor, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{msg.sender?.username || 'Kullanıcı'}</strong>
                     <span>{msg.createdAt ? new Date(msg.createdAt).toLocaleDateString('tr-TR') : ''}</span>
-                  </div>
-                  <div style={{ fontSize: '14px', color: textColor, opacity: 0.92, wordBreak: 'break-word' }}>
+                  </span>
+                  <span style={{ fontSize: '14px', color: textColor, opacity: 0.92, wordBreak: 'break-word' }}>
                     {isDeletedForEveryoneMessage(msg)
                       ? 'Bu mesaj silindi'
                       : msg.content || (msg.fileType === 'image' || msg.fileType?.startsWith('image')
@@ -584,8 +599,8 @@ export default function Sidebar({
                           : msg.fileType === 'audio'
                             ? 'Ses kaydı'
                             : msg.fileName || 'Dosya')}
-                  </div>
-                </div>
+                  </span>
+                </button>
               ))
             ) : (
               <div style={{ padding: '18px', textAlign: 'center', color: iconColor, fontSize: '13px' }}>Henüz yıldızlanan mesaj yok.</div>
@@ -595,7 +610,12 @@ export default function Sidebar({
       )}
 
       {/* --- ANA LİSTE ALANI --- */}
-      <div className="users-list" style={{ flex: 1, overflowY: 'auto', position: 'relative' }}>
+      <div ref={listRef} className="users-list" style={{ flex: 1, overflowY: 'auto', position: 'relative' }}
+        onScroll={(event) => {
+          if (event.currentTarget.clientHeight && !isGlobalSearchActive && !isContactsListView && !isCallsView) {
+            listPosition.current = event.currentTarget.scrollTop;
+          }
+        }}>
         {/* Tam Ekran Rehber Görünümü */}
         {isContactsListView && (
           <div style={{ position: 'absolute', inset: 0, zIndex: 45, background: isDarkMode ? '#111b21' : '#ffffff', color: textColor, overflowY: 'auto', display: 'flex', flexDirection: 'column' }}>
@@ -606,6 +626,7 @@ export default function Sidebar({
                   value={contactsSearchTerm}
                   onChange={(event) => setContactsSearchTerm(event.target.value)}
                   placeholder="Kullanıcı ara..."
+                  aria-label="Kullanıcı ara"
                   autoFocus
                   style={{
                     width: '100%',
@@ -615,7 +636,6 @@ export default function Sidebar({
                     background: isDarkMode ? '#202c33' : '#f0f2f5',
                     color: textColor,
                     fontSize: '14px',
-                    outline: 'none',
                     boxSizing: 'border-box'
                   }}
                 />
@@ -623,40 +643,17 @@ export default function Sidebar({
             </div>
 
             <div style={{ flex: 1, overflowY: 'auto' }}>
-              {contactsSearchTerm.trim() === '' && (
-                <div 
-                  onClick={openGroupCreator}
-                  className="user-item"
-                  style={{ 
-                    display: 'flex', 
-                    alignItems: 'center', 
-                    padding: '10px 15px', 
-                    cursor: 'pointer', 
-                    borderBottom: `1px solid ${borderColor}`,
-                    color: textColor
-                  }}
-                >
-                  <div className="avatar-small" style={{ width: '40px', height: '40px', borderRadius: '50%', background: 'rgba(249, 115, 22, 0.15)', color: '#f97316', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '18px', marginRight: '12px', flexShrink: 0 }}>
-                    👥
-                  </div>
-                  <div className="user-info">
-                    <span className="user-name" style={{ color: '#f97316', fontWeight: 600 }}>Yeni Grup Kur</span>
-                    <div style={{ fontSize: '11px', color: iconColor, marginTop: '2px' }}>Arkadaşlarınla grup sohbeti başlat</div>
-                  </div>
-                </div>
-              )}
-
               {filteredContactUsers.length > 0 ? filteredContactUsers.map((user) => (
-                <div key={user.id} className={`user-item ${selectedUser?.id === user.id ? 'active' : ''}`} onClick={() => startContactChat(user)} style={{ color: textColor, cursor: 'pointer' }}>
-                  <div className="avatar-small" style={{ position: 'relative', overflow: 'visible' }}>
+                <button type="button" key={user.id} className={`user-item sidebar-row-button sidebar-chat-row ${selectedUser?.id === user.id ? 'active' : ''}`} onClick={() => startContactChat(user)}>
+                  <span className="avatar-small" style={{ position: 'relative', overflow: 'visible' }}>
                     {user.avatarUrl ? <img src={user.avatarUrl} alt="" style={{ width: '100%', height: '100%', borderRadius: '50%', objectFit: 'cover' }} /> : user.username.charAt(0).toUpperCase()}
                     {user.isOnline && <span style={{ position: 'absolute', right: '-1px', bottom: '1px', width: '11px', height: '11px', borderRadius: '50%', background: '#25d366', border: `2px solid ${panelBg}` }} />}
-                  </div>
-                  <div className="user-info">
+                  </span>
+                  <span className="user-info">
                     <span className="user-name">{user.username}</span>
-                    <div style={{ fontSize: '12px', color: iconColor, marginTop: '3px' }}>{user.isOnline ? 'Çevrimiçi' : 'Sohbet başlat'}</div>
-                  </div>
-                </div>
+                    <span style={{ fontSize: '12px', color: iconColor, marginTop: '3px' }}>{user.isOnline ? 'Çevrimiçi' : 'Sohbet başlat'}</span>
+                  </span>
+                </button>
               )) : (
                 <div style={{ padding: '18px', textAlign: 'center', color: iconColor, fontSize: '13px' }}>Kullanıcı bulunamadı.</div>
               )}
@@ -689,91 +686,72 @@ export default function Sidebar({
           </div>
         )}
 
-        {/* Global Arama Sonuçları Overlay Paneli */}
         {isGlobalSearchActive && (
-          <>
-          <div style={{ position: 'absolute', top: '10px', left: '10px', right: '10px', bottom: '10px', zIndex: 25, background: isDarkMode ? 'rgba(32,44,51,0.97)' : 'rgba(255,255,255,0.97)', border: `1px solid ${borderColor}`, borderRadius: '16px', boxShadow: '0 18px 48px rgba(0,0,0,0.28)', overflow: 'hidden', color: textColor, display: 'flex', flexDirection: 'column', backdropFilter: 'blur(5px)' }}>
-            <div style={{ padding: '14px 15px', borderBottom: `1px solid ${borderColor}`, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px' }}>
-              <div>
-                <div style={{ color: '#f97316', fontSize: '12px', fontWeight: 800, textTransform: 'uppercase' }}>Arama Sonuçları</div>
-                <div style={{ fontSize: '13px', color: iconColor, marginTop: '3px' }}>"{searchTerm}" için kişiler ve mesajlar</div>
+          <section aria-label="Arama sonuçları">
+            <h3 className="list-title">Sohbetler</h3>
+            {searchConversations.length ? searchConversations.map(renderConversationRow) : <p className="sidebar-list-status">Sohbet bulunamadı.</p>}
+            <h3 className="list-title">Kişiler</h3>
+            {searchUserResults.length ? searchUserResults.map((user) => (
+              <button type="button" key={user.id} className="user-item sidebar-row-button sidebar-chat-row" onClick={() => startContactChat(user)}>
+                <span className="avatar-small">{user.avatarUrl ? <img src={user.avatarUrl} alt="" /> : user.username[0]?.toUpperCase()}</span>
+                <span className="user-name">{user.username}</span>
+              </button>
+            )) : <p className="sidebar-list-status">Kişi bulunamadı.</p>}
+            <h3 className="list-title">Mesajlar</h3>
+            {isSearching ? <p className="sidebar-list-status" role="status">Mesajlar aranıyor…</p>
+              : searchFailed ? <div className="sidebar-list-status" role="status">
+                <span>Mesajlar aranamadı.</span>
+                <Button size="small" variant="outline" text="Tekrar dene" onClick={() => void handleSearchChange(searchTerm)} />
               </div>
-              <button onClick={() => { void handleSearchChange({ target: { value: '' } } as React.ChangeEvent<HTMLInputElement>); }} style={{ border: 'none', background: panelBg, color: iconColor, width: '32px', height: '32px', borderRadius: '50%', cursor: 'pointer', fontSize: '18px' }}>×</button>
-            </div>
-
-            <div style={{ flex: 1, overflowY: 'auto', paddingBottom: '10px' }}>
-              {searchUserResults.length > 0 && (
-                <>
-                  <h3 className="list-title" style={{ padding: '15px 15px 5px 15px', margin: 0, fontSize: '13px', color: '#f97316', textTransform: 'uppercase' }}>Kullanıcılar</h3>
-                  {searchUserResults.map((user) => (
-                    <div key={user.id} className={`user-item ${selectedUser?.id === user.id ? 'active' : ''}`} onClick={() => startContactChat(user)} style={{ color: textColor, cursor: 'pointer' }}>
-                      <div className="avatar-small" style={{ position: 'relative', overflow: 'visible' }}>
-                        {user.avatarUrl ? <img src={user.avatarUrl} alt="" style={{ width: '100%', height: '100%', borderRadius: '50%', objectFit: 'cover' }} /> : user.username.charAt(0).toUpperCase()}
-                        {user.isOnline && <span style={{ position: 'absolute', right: '-1px', bottom: '1px', width: '11px', height: '11px', borderRadius: '50%', background: '#25d366', border: `2px solid ${panelBg}` }} />}
-                      </div>
-                      <div className="user-info">
-                        <span className="user-name">{user.username}</span>
-                        <div style={{ fontSize: '12px', color: iconColor, marginTop: '3px' }}>Sohbet başlat</div>
-                      </div>
-                      <button onClick={(event) => { event.stopPropagation(); startContactChat(user); }} style={{ border: 'none', background: '#f97316', color: 'white', borderRadius: '999px', padding: '6px 10px', fontSize: '12px', fontWeight: 700, cursor: 'pointer', marginLeft: 'auto' }}>
-                        Başlat
-                      </button>
-                    </div>
-                  ))}
-                </>
-              )}
-
-              <h3 className="list-title" style={{ padding: '15px 15px 5px 15px', margin: 0, fontSize: '13px', color: '#f97316', textTransform: 'uppercase' }}>Mesajlarda Bulunanlar</h3>
-              {isSearching ? (
-                <div style={{ padding: '14px 15px', fontSize: '13px', color: iconColor }}>Aranıyor...</div>
-              ) : visibleMessageResults.length > 0 ? (
-                visibleMessageResults.map((msg) => (
-                  <div key={msg.id} className="user-item" onClick={() => handleMessageClick(msg)} style={{ flexDirection: 'column', alignItems: 'flex-start', padding: '12px 15px', borderBottom: `1px solid ${borderColor}`, cursor: 'pointer' }}>
-                    <div style={{ fontSize: '12px', color: iconColor, marginBottom: '4px' }}>
-                      <strong style={{ color: textColor }}>{msg.sender?.username}</strong> yazdı:
-                    </div>
-                    <div style={{ fontSize: '14px', color: textColor, opacity: 0.9 }}>
-                      {getMessagePreview(msg).length > 40 ? `${getMessagePreview(msg).substring(0, 40)}...` : getMessagePreview(msg)}
-                    </div>
-                  </div>
-                ))
-              ) : (
-                <div style={{ padding: '14px 15px', fontSize: '13px', color: iconColor }}>Mesaj bulunamadı.</div>
-              )}
-            </div>
-          </div>
-          </>
+              : visibleMessageResults.length ? visibleMessageResults.map((message) => (
+                <button type="button" key={message.id} className="user-item sidebar-row-button sidebar-search-result" onClick={() => handleMessageClick(message)}>
+                  <strong>{message.conversation && getConversationTitle(message.conversation)}</strong>
+                  <span className="sidebar-search-meta">{message.sender?.username || 'Kullanıcı'}{message.createdAt && ` · ${formatConversationTime(message.createdAt)}`}</span>
+                  <span><MessageSearchSnippet text={getMessagePreview(message)} alternate={message.fileName} query={searchTerm} /></span>
+                </button>
+              )) : <p className="sidebar-list-status">Mesaj bulunamadı.</p>}
+          </section>
         )}
 
         {/* Arşiv Geçiş Butonu */}
         {!isArchiveView && !isContactsListView && !isCallsView && archivedConversations.length > 0 && searchTerm.trim() === '' && (
-          <div onClick={() => { setIsArchiveView(true); setIsCallsView(false); setIsContactsListView(false); }} className="user-item" style={{ color: textColor, borderBottom: `1px solid ${borderColor}`, cursor: 'pointer' }}>
-            <div className="avatar-small" style={{ background: '#f97316', color: 'white', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+          <button type="button" onClick={() => setIsArchiveView(true)} className="user-item sidebar-row-button sidebar-chat-row">
+            <span className="avatar-small" style={{ background: '#f97316', color: 'white' }} aria-hidden="true">
               <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                 <polyline points="21 8 21 21 3 21 3 8"></polyline>
                 <rect x="1" y="3" width="22" height="5" rx="1"></rect>
                 <line x1="10" y1="12" x2="14" y2="12"></line>
               </svg>
-            </div>
-            <div className="user-info">
+            </span>
+            <span className="user-info">
               <span className="user-name">Arşivlenen sohbetler</span>
-              <div style={{ fontSize: '12px', color: iconColor, marginTop: '3px' }}>Ayrı arşiv görünümüne git</div>
-            </div>
+            </span>
             {archivedUnreadCount > 0 && (
               <span style={{ background: '#f97316', color: 'white', padding: '2px 8px', borderRadius: '999px', fontSize: '12px', marginLeft: 'auto' }}>
                 {archivedUnreadCount}
               </span>
             )}
-          </div>
+          </button>
         )}
 
-        {/* Standart Sohbet Listesi Başlığı ve Satırları */}
-        <h3 className="list-title" style={{ padding: '15px 15px 5px 15px', margin: 0, fontSize: '13px', color: iconColor, textTransform: 'uppercase' }}>
-          {isArchiveView ? 'Arşivlenenler' : 'Son Sohbetler'}
-        </h3>
-        {filteredConversations.length > 0
-          ? filteredConversations.map(renderConversationRow)
-          : <div style={{ padding: '10px 15px', fontSize: '13px', color: iconColor }}>{isArchiveView ? 'Arşivde sohbet yok.' : 'Henüz sohbet yok.'}</div>}
+        {!isGlobalSearchActive && !isContactsListView && !isCallsView && <>
+        {conversationListStatus === 'error' && <div className="sidebar-list-status" role="status">
+          <span>Sohbetler yüklenemedi.</span>
+          <Button size="small" variant="outline" text="Tekrar dene" onClick={onRetryConversations} />
+        </div>}
+        {filteredConversations.map(renderConversationRow)}
+        {filteredConversations.length === 0 && conversationListStatus === 'loading' && (
+          <div className="sidebar-list-loading" role="status" aria-label="Sohbetler yükleniyor">
+            {[0, 1, 2, 3].map((row) => <div className="sidebar-skeleton-row" key={row} aria-hidden="true"><span /><span /></div>)}
+          </div>
+        )}
+        {filteredConversations.length === 0 && conversationListStatus === 'ready' && (
+          <div className="sidebar-list-status">
+            <span>{unreadOnly ? 'Okunmamış sohbet yok.' : isArchiveView ? 'Arşivde sohbet yok.' : 'Henüz sohbet yok.'}</span>
+            {!isArchiveView && !unreadOnly && !searchTerm.trim() && <Button size="small" text="Kişileri aç" onClick={openContactsPanel} />}
+          </div>
+        )}
+        </>}
       </div>
 
       </div>

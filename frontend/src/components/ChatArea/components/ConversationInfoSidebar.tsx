@@ -13,10 +13,11 @@
  * 4. 'starred'   -> Kullanıcının favorilere eklediği (yıldızladığı) mesajlar.
  */
 
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { User, Conversation, Message } from '../../../types/chat';
 import AvatarViewerModal from '../../Modals/AvatarViewerModal';
 import { getMessagePreview, isVideoMessage } from '../chatTimeline';
+import { useDialogFocus } from '../../../hooks/useDialogFocus';
 
 interface ConversationInfoSidebarProps {
   isConversationInfoOpen: boolean;
@@ -30,8 +31,8 @@ interface ConversationInfoSidebarProps {
   mediaMessages: Message[];
   linkItems: Array<{ messageId: string; url: string }>;
   conversationStarredMessages: Message[];
-  conversationInfoTab: 'media' | 'links' | 'starred';
-  setConversationInfoTab: (tab: 'media' | 'links' | 'starred') => void;
+  conversationInfoTab: 'media' | 'documents' | 'links' | 'starred';
+  setConversationInfoTab: (tab: 'media' | 'documents' | 'links' | 'starred') => void;
   scrollToMessage: (messageId?: string) => void;
   panelBg: string;
   inputBg: string;
@@ -55,23 +56,27 @@ export default function ConversationInfoSidebar({
   avatarProfileUser: _avatarProfileUser, setAvatarProfileUser: _setAvatarProfileUser, onStartDirectChat: _onStartDirectChat, onStartCallWithUser: _onStartCallWithUser
 }: ConversationInfoSidebarProps) {
   const [viewerUser, setViewerUser] = useState<{ avatarUrl: string | null; username: string } | null>(null);
+  const [isOverlay, setIsOverlay] = useState(() => window.matchMedia('(max-width: 1120px)').matches);
+  const infoRef = useRef<HTMLElement>(null);
+  useDialogFocus(infoRef, isConversationInfoOpen && isOverlay, () => setIsConversationInfoOpen(false));
+  useEffect(() => {
+    const query = window.matchMedia('(max-width: 1120px)');
+    const update = () => setIsOverlay(query.matches);
+    query.addEventListener('change', update);
+    return () => query.removeEventListener('change', update);
+  }, []);
+  const listedAttachments = mediaMessages.filter((message) => {
+    const visual = message.fileType?.startsWith('image') || isVideoMessage(message);
+    return conversationInfoTab === 'documents' ? !visual : visual;
+  });
+  const sections = { media: 'Fotoğraf ve video', documents: 'Belgeler', links: 'Bağlantılar', starred: 'Yıldızlılar' } as const;
 
   return (
     <>
       {isConversationInfoOpen && (
-        <div className="conversation-info-sidebar" style={{
-          position: 'absolute',
-          top: 0,
-          left: 0,
-          right: 0,
-          bottom: 0,
-          width: '100%',
-          background: panelBg,
-          display: 'flex',
-          flexDirection: 'column',
-          zIndex: 100,
-          animation: 'slideInRight 0.25s ease-out'
-        }}>
+        <aside ref={infoRef} className="conversation-info-sidebar" role={isOverlay ? 'dialog' : undefined} aria-modal={isOverlay || undefined}
+          tabIndex={-1} aria-label="Sohbet bilgisi" style={{ background: panelBg }}
+          onKeyDown={(event) => { if (event.key === 'Escape') setIsConversationInfoOpen(false); }}>
           {/* YAN PANEL HEADER */}
           <div style={{
             display: 'flex',
@@ -86,8 +91,10 @@ export default function ConversationInfoSidebar({
               {activeConversation?.isGroup ? 'Grup Bilgisi' : 'Kişi Bilgisi'}
             </h3>
             <button
+              type="button"
+              data-dialog-focus
               onClick={() => setIsConversationInfoOpen(false)}
-              aria-label="Kapat"
+              aria-label="Sohbete dön"
               style={{ background: 'none', border: 'none', fontSize: '20px', cursor: 'pointer', color: iconColor }}
             >
               ✖
@@ -140,10 +147,12 @@ export default function ConversationInfoSidebar({
           </div>
 
           {/* TAB SEKMELERİ (Medya, Bağlantılar, Yıldızlı) */}
-          <div style={{ display: 'flex', borderBottom: `1px solid ${borderColor}`, background: inputBg }}>
-            {(['media', 'links', 'starred'] as const).map((tab) => (
+          <div className="conversation-info-tabs" role="group" aria-label="Paylaşılan içerik" style={{ borderBottom: `1px solid ${borderColor}`, background: inputBg }}>
+            {(Object.keys(sections) as Array<keyof typeof sections>).map((tab) => (
               <button
                 key={tab}
+                type="button"
+                aria-pressed={conversationInfoTab === tab}
                 onClick={() => setConversationInfoTab(tab)}
                 style={{
                   flex: 1,
@@ -151,15 +160,13 @@ export default function ConversationInfoSidebar({
                   background: 'none',
                   border: 'none',
                   borderBottom: conversationInfoTab === tab ? '2px solid #f97316' : '2px solid transparent',
-                  color: conversationInfoTab === tab ? '#f97316' : iconColor,
+                  color: conversationInfoTab === tab ? 'var(--focus-color)' : iconColor,
                   fontSize: '12px',
                   fontWeight: conversationInfoTab === tab ? 'bold' : 'normal',
                   cursor: 'pointer'
                 }}
               >
-                {tab === 'media' && '🖼️ Medya'}
-                {tab === 'links' && '🔗 Bağlantı'}
-                {tab === 'starred' && `⭐ (${conversationStarredMessages.length})`}
+                {sections[tab]}
               </button>
             ))}
           </div>
@@ -167,20 +174,23 @@ export default function ConversationInfoSidebar({
           {/* TAB İÇERİKLERİ */}
           <div style={{ flex: 1, overflowY: 'auto', padding: '16px' }}>
             {/* 1. MEDYA VE DOSYALAR TABI */}
-            {conversationInfoTab === 'media' && (
+            {(conversationInfoTab === 'media' || conversationInfoTab === 'documents') && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-                {mediaMessages.length === 0 ? (
-                  <p style={{ textAlign: 'center', color: iconColor, fontSize: '14px', padding: '20px 0' }}>Henüz medya paylaşılmadı.</p>
+                {listedAttachments.length === 0 ? (
+                  <p style={{ textAlign: 'center', color: iconColor, fontSize: '14px', padding: '20px 0' }}>
+                    {conversationInfoTab === 'documents' ? 'Henüz dosya paylaşılmadı.' : 'Henüz fotoğraf veya video paylaşılmadı.'}
+                  </p>
                 ) : (
-                  mediaMessages.map((message) => (
+                  listedAttachments.map((message) => (
                     <div
                       key={message.id}
                       style={{ display: 'flex', alignItems: 'center', gap: '12px', padding: '10px', borderRadius: '10px', background: inputBg }}
                     >
                       <button
                         type="button"
-                        aria-label={message.fileName ? `${message.fileName} dosyasını aç` : 'Medyayı aç'}
+                        aria-label={message.encryptedFileMetadata ? 'Dosyanın mesajına git' : message.fileName ? `${message.fileName} dosyasını aç` : 'Medyayı aç'}
                         onClick={() => {
+                          if (message.encryptedFileMetadata) { scrollToMessage(message.id); return; }
                           if (!message.fileUrl) return;
                           if (message.fileType === 'image' || message.fileType?.startsWith('image')) {
                             setLightboxImageUrl(message.fileUrl, message.expiresAt);
@@ -190,9 +200,9 @@ export default function ConversationInfoSidebar({
                         }}
                         style={{ position: 'relative', width: '50px', height: '50px', padding: 0, borderRadius: '8px', border: 'none', background: '#f97316', color: '#ffffff', cursor: message.fileUrl ? 'pointer' : 'default', overflow: 'hidden', flexShrink: 0 }}
                       >
-                        {(message.fileType === 'image' || message.fileType?.startsWith('image')) && message.fileUrl
+                        {(message.fileType === 'image' || message.fileType?.startsWith('image')) && message.fileUrl && !message.encryptedFileMetadata
                           ? <img src={message.fileUrl} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }} />
-                          : isVideoMessage(message) && message.fileUrl
+                          : isVideoMessage(message) && message.fileUrl && !message.encryptedFileMetadata
                             ? <>
                               <video src={message.fileUrl} muted playsInline preload="metadata" style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }} />
                               <span aria-hidden="true" style={{ position: 'absolute', inset: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'rgba(17,24,39,0.24)' }}>
@@ -241,16 +251,16 @@ export default function ConversationInfoSidebar({
                   <p style={{ textAlign: 'center', color: iconColor, fontSize: '13px' }}>Yıldızlı mesaj bulunmuyor.</p>
                 ) : (
                   conversationStarredMessages.map((msg) => (
-                    <div key={msg.id} onClick={() => scrollToMessage(msg.id)} style={{ padding: '10px 12px', background: inputBg, borderRadius: '8px', cursor: 'pointer', borderLeft: '3px solid #eab308' }}>
-                      <div style={{ fontSize: '11px', color: '#eab308', fontWeight: 'bold', marginBottom: '2px' }}>{msg.sender?.username || 'Kullanıcı'}</div>
-                      <div style={{ fontSize: '13px', color: textColor }}>{getMessagePreview(msg)}</div>
-                    </div>
+                    <button type="button" key={msg.id} className="conversation-starred-message" onClick={() => scrollToMessage(msg.id)}>
+                      <strong>{msg.sender?.username || 'Kullanıcı'}</strong>
+                      <span>{getMessagePreview(msg)}</span>
+                    </button>
                   ))
                 )}
               </div>
             )}
           </div>
-        </div>
+        </aside>
       )}
 
       {lightboxImageUrl && (

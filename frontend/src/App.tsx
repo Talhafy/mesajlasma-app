@@ -104,6 +104,25 @@ export default function App() {
   // TEMA (Karanlık / Aydınlık Mod)
   const [isDarkMode, setIsDarkMode] = useState(() => localStorage.getItem('theme') === 'dark');
 
+  useEffect(() => {
+    const viewport = window.visualViewport;
+    if (!viewport) return;
+    const root = document.documentElement;
+    const update = () => {
+      if (window.innerWidth < 768 && viewport.scale === 1 && viewport.height < window.innerHeight) {
+        root.style.setProperty('--app-visible-height', `${Math.round(viewport.height)}px`);
+      } else {
+        root.style.removeProperty('--app-visible-height');
+      }
+    };
+    viewport.addEventListener('resize', update);
+    update();
+    return () => {
+      viewport.removeEventListener('resize', update);
+      root.style.removeProperty('--app-visible-height');
+    };
+  }, []);
+
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const lastSentTypingRef = useRef<{ conversationId: string; isTyping: boolean } | null>(null);
   const lastSentRecordingRef = useRef<{ conversationId: string; isRecording: boolean } | null>(null);
@@ -174,6 +193,7 @@ export default function App() {
     usersList,
     groupsList,
     conversationList,
+    conversationListStatus,
     firstUnreadMessageId,
     selectedUser,
     activeConversation,
@@ -187,7 +207,6 @@ export default function App() {
     autoScrollRef,
     setGroupsList,
     setConversationList,
-    setSelectedUser,
     setActiveConversation,
     setMessages,
     setNewMessage,
@@ -206,6 +225,7 @@ export default function App() {
     forgetHistoryMessage,
     markGroupLeft,
     startChat,
+    closeChat,
     startGroupChat
   } = useChatManager({
     socket,
@@ -718,11 +738,6 @@ export default function App() {
     }
   };
 
-  const closeChat = () => {
-    setActiveConversation(null);
-    setSelectedUser(null);
-  };
-
   const reconnectRealtime = async () => {
     if (!socket) return;
     try {
@@ -860,6 +875,8 @@ export default function App() {
         <Sidebar
           currentUser={currentUser}
           conversationList={conversationList}
+          conversationListStatus={conversationListStatus}
+          onRetryConversations={() => void fetchConversations()}
           usersList={usersList}
           activeConversation={activeConversation}
           selectedUser={selectedUser}

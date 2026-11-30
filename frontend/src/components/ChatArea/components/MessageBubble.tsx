@@ -278,6 +278,14 @@ export default function MessageBubble({
   const [activeDropdownMsgId, setActiveDropdownMsgId] = useState<string | null>(null);
   const [decryptedMediaUrl, setDecryptedMediaUrl] = useState<string | null>(null);
   const dropdownRef = useRef<HTMLDivElement>(null);
+  const menuTriggerRef = useRef<HTMLButtonElement>(null);
+  const openedWithKeyboard = useRef(false);
+
+  useEffect(() => {
+    if (activeDropdownMsgId && isDropdownPositioned && openedWithKeyboard.current) {
+      dropdownRef.current?.querySelector('button')?.focus();
+    }
+  }, [activeDropdownMsgId, isDropdownPositioned]);
 
   useEffect(() => {
     const targetMsg = item.message;
@@ -329,7 +337,10 @@ export default function MessageBubble({
     };
 
     const handleEscape = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') closeDropdown();
+      if (event.key === 'Escape') {
+        closeDropdown();
+        if (openedWithKeyboard.current) menuTriggerRef.current?.focus();
+      }
     };
 
     document.addEventListener('mousedown', handleClickOutside);
@@ -424,6 +435,7 @@ export default function MessageBubble({
   // Açılır Menü Konumunu Hesaplama
   const openMenu = (e: React.MouseEvent, msgId: string) => {
     e.stopPropagation();
+    openedWithKeyboard.current = e.detail === 0;
     const rect = e.currentTarget.getBoundingClientRect();
     setDropdownAnchor({
       top: rect.top,
@@ -500,8 +512,8 @@ export default function MessageBubble({
       <div
         className={`message-bubble-container ${isMe ? 'message-bubble-outgoing' : 'message-bubble-incoming'} ${isDeletedForEveryone ? 'message-bubble-deleted' : ''}`}
         style={{
-          background: isDeletedForEveryone ? undefined : isMe ? '#f97316' : inputBg,
-          color: isDeletedForEveryone ? undefined : isMe ? '#ffffff' : textColor
+          background: isDeletedForEveryone ? undefined : isMe ? 'var(--outgoing-bg)' : inputBg,
+          color: isDeletedForEveryone ? undefined : isMe ? 'var(--outgoing-text)' : textColor
         }}
       >
         {highlightSequence !== undefined && (
@@ -599,13 +611,14 @@ export default function MessageBubble({
         {/* MESAJ SEÇENEKLERİ DROPDOWN AÇMA BUTONU */}
         {!isSelectMode && !msg.deliveryStatus && (
           <button
+            ref={menuTriggerRef}
             className={`message-menu-trigger ${activeDropdownMsgId === msg.id ? 'is-open' : ''}`}
             onClick={(e) => openMenu(e, msg.id)}
             aria-label="Mesaj seçeneklerini aç"
             aria-expanded={activeDropdownMsgId === msg.id}
             style={{
-              background: isDeletedForEveryone ? 'transparent' : isMe ? '#f97316' : inputBg,
-              color: isDeletedForEveryone ? undefined : isMe ? '#ffffff' : iconColor,
+              background: isDeletedForEveryone ? 'transparent' : isMe ? 'var(--outgoing-bg)' : inputBg,
+              color: isDeletedForEveryone ? undefined : isMe ? 'var(--outgoing-text)' : iconColor,
             }}
           >
             <span aria-hidden="true">⌄</span>
@@ -618,7 +631,7 @@ export default function MessageBubble({
         <div
           ref={dropdownRef}
           className="msg-dropdown-menu"
-          role="menu"
+          role="group"
           aria-label="Mesaj işlemleri"
           style={{
             position: 'fixed',

@@ -95,7 +95,7 @@ interface ChatAreaProps {
   onStartCallWithUser?: (targetUser: User, callType: 'audio' | 'video') => void;
 }
 
-type ConversationInfoTab = 'media' | 'links' | 'starred';
+type ConversationInfoTab = 'media' | 'documents' | 'links' | 'starred';
 
 const formatSeconds = (totalSeconds: number) => {
   const mins = Math.floor(totalSeconds / 60);
@@ -877,6 +877,11 @@ export default function ChatArea({
           isBlockedLocally={isBlockedLocally}
           handleBlockToggle={handleBlockToggle}
         />
+        {isReadOnlyHistory && activeConversation && (
+          <div className="chat-history-jump">
+            <button type="button" className="action-btn-outline" onClick={() => onClearPersonalHistory(activeConversation.id)}>Geçmişi benden temizle</button>
+          </div>
+        )}
         {hasNewer && (
           <div className="chat-history-jump">
             <button type="button" className="action-btn-outline" onClick={() => onFocusMessage()}>Son mesajlara dön</button>

@@ -78,7 +78,7 @@ export default function ChatHeader({
   );
 
   return (
-    <div className="chat-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '15px 20px', background: panelBg, borderBottom: `1px solid ${borderColor}`, height: '71px', boxSizing: 'border-box' }}>
+    <div className="chat-header" style={{ justifyContent: 'space-between', background: panelBg, borderBottom: `1px solid ${borderColor}`, boxSizing: 'border-box' }}>
       {/* 1. SEÇİM MODU VEYA NORMAL SOHBET BİLGİ ALANI */}
       {isSelectMode ? (
         <div className="chat-title-info" style={{ display: 'flex', alignItems: 'center', gap: '12px', minWidth: 0, flex: '1 1 auto' }}>
@@ -103,6 +103,7 @@ export default function ChatHeader({
             <h2 style={{ margin: 0, fontSize: '16px', color: textColor, fontWeight: '600', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
               {activeConversation?.isGroup ? activeConversation?.name : chatPartner?.username}
             </h2>
+            {isReadOnlyHistory && <span className="chat-read-only-label">Grup geçmişi · Salt okunur</span>}
             {!activeConversation?.isGroup && partnerStatus && !(chatPartner?.isBlocked || chatPartner?.blockedByOther) && (
               <div style={{ marginTop: '2px', fontSize: '11px', color: typingUsername || recordingUsername || chatPartner?.isOnline ? '#f97316' : iconColor, display: 'flex', alignItems: 'center', gap: '6px' }}>
                 {(typingUsername || recordingUsername) && <span className="typing-dots" aria-hidden="true"><i /><i /><i /></span>}

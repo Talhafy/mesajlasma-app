@@ -1,4 +1,6 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useId, useRef } from 'react';
+import { useDialogFocus } from '../../hooks/useDialogFocus';
+import Button from '../UI/Button';
 import './Modals.css';
 
 /**
@@ -39,21 +41,9 @@ export default function ConfirmModal({
 }: ConfirmModalProps) {
   // Modal kutusunun DOM referansı (dışına tıklanmayı algılamak için kullanılır)
   const modalRef = useRef<HTMLDivElement>(null);
-
-  // Esc (Escape) tuşuna basıldığında modalı kapatma / iptal etme dinleyicisi
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        onCancel();
-      }
-    };
-    if (isOpen) {
-      window.addEventListener('keydown', handleKeyDown);
-    }
-    return () => {
-      window.removeEventListener('keydown', handleKeyDown);
-    };
-  }, [isOpen, onCancel]);
+  const titleId = useId();
+  const descriptionId = useId();
+  useDialogFocus(modalRef, isOpen, onCancel);
 
   // Modal kapalıysa DOM'a hiçbir şey çizmeyip null döner
   if (!isOpen) return null;
@@ -70,35 +60,29 @@ export default function ConfirmModal({
     // Karartılmış arka plan overlay alanı
     <div className="confirm-overlay" onClick={handleOverlayClick}>
       {/* Modal ana içerik kutusu */}
-      <div className="confirm-modal-box" ref={modalRef}>
+      <div className="confirm-modal-box" ref={modalRef} role="alertdialog" aria-modal="true" aria-labelledby={titleId} aria-describedby={descriptionId} tabIndex={-1}>
         {/* Modal Başlık Alanı */}
         <div className="confirm-modal-header">
           {/* Tehlikeli işlemlerde uyarı (⚠️), bilgi işlemlerinde (ℹ️) ikonu gösterilir */}
-          <div className={`confirm-icon-wrapper ${isDanger ? 'danger' : 'info'}`}>
+          <div className={`confirm-icon-wrapper ${isDanger ? 'danger' : 'info'}`} aria-hidden="true">
             {isDanger ? '⚠️' : 'ℹ️'}
           </div>
-          <h3>{title}</h3>
+          <h3 id={titleId}>{title}</h3>
         </div>
 
         {/* Modal Gövde / Mesaj Alanı */}
         <div className="confirm-modal-body">
-          <p>{message}</p>
+          <p id={descriptionId}>{message}</p>
         </div>
 
         {/* Modal Alt Butonlar Alanı */}
         <div className="confirm-modal-footer">
           {/* İptal Butonu */}
-          <button type="button" className="confirm-btn-cancel" onClick={onCancel}>
+          <button type="button" className="confirm-btn-cancel" data-dialog-focus onClick={onCancel}>
             {cancelText}
           </button>
           {/* Onay Butonu (Tehlikeli ise kırmızı 'danger', normal ise 'primary' stili uygulanır) */}
-          <button 
-            type="button" 
-            className={`confirm-btn-action ${isDanger ? 'danger' : 'primary'}`} 
-            onClick={onConfirm}
-          >
-            {confirmText}
-          </button>
+          <Button variant={isDanger ? 'danger' : 'primary'} text={confirmText} onClick={onConfirm} />
         </div>
       </div>
     </div>

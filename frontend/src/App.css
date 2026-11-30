@@ -31,6 +31,11 @@ body.dark-theme {
   --input-bg: #2a3942;
 }
 
+:is(button, a, input, textarea, summary, select):focus-visible {
+  outline: 2px solid var(--focus-color);
+  outline-offset: 2px;
+}
+
 /* --- ORTAK EKRAN ELEMANLARI / UTILITY CLASSES --- */
 .avatar-circle {
   width: 40px;
@@ -113,7 +118,7 @@ body {
 .app-container { 
   display: flex; 
   height: 100vh; 
-  height: 100dvh; 
+  height: var(--app-visible-height, 100dvh);
   width: 100%; 
   background: #fff; 
   transition: background-color 0.3s ease;
@@ -132,16 +137,16 @@ body {
 }
 
 /* --- MOBİL VE TABLET UYUMU (RESPONSIVE) --- */
-@media screen and (max-width: 576px) {
+@media screen and (max-width: 767px) {
   .app-container { flex-direction: column; padding-left: 0; }
   
   /* SOHBET KAPALIYSA SIDEBAR'I TAM EKRAN YAP */
   .sidebar { width: 100% !important; border-right: none; }
-  .chat-area { display: none !important; width: 100%; }
+  .app-container:not(.chat-active) :is(.chat-area-wrapper, .empty-chat-state) { display: none !important; }
 
   /* SOHBET AÇIKSA SIDEBAR'I GİZLE, SOHBETİ AÇ */
   .app-container.chat-active .sidebar { display: none !important; }
-  .app-container.chat-active .chat-area { display: flex !important; }
+  .app-container.chat-active .chat-area-wrapper { width: 100%; }
 
   .mobile-back-btn { display: block; }
 }
@@ -212,6 +217,8 @@ body.dark-theme .custom-btn.ghost:hover { background: #202c33; }
   background-color: #ffffff;
   box-shadow: 0 0 0 3px rgba(249, 115, 22, 0.12);
 }
+
+.global-search-input:focus-visible { outline: 2px solid var(--focus-color); }
 
 /* KARANLIK MOD (DARK THEME) İÇİN ARAMA ÇUBUĞU */
 body.dark-theme .global-search-input {

@@ -125,6 +125,25 @@ vi.mock('../crypto/mlsClient', () => ({
   ensureDeviceRegistered: vi.fn()
 }));
 
+it('loads all conversation pages and keeps existing rows when a refresh fails', async () => {
+  const { result } = renderChat();
+  const firstPage = { id: 'recent', isGroup: false } satisfies Conversation;
+  const nextPage = { id: 'older', isGroup: false } satisfies Conversation;
+  expect(result.current.conversationListStatus).toBe('loading');
+  api.get.mockResolvedValueOnce({ data: { items: [firstPage], nextCursor: 'next' } })
+    .mockResolvedValueOnce({ data: { items: [nextPage] } });
+  await act(() => result.current.fetchConversations(user.id));
+
+  expect(api.get).toHaveBeenLastCalledWith('/conversations', { params: { cursor: 'next', limit: 100 } });
+  expect(result.current.conversationList.map(({ id }) => id)).toEqual(['recent', 'older']);
+  expect(result.current.conversationListStatus).toBe('ready');
+
+  api.get.mockRejectedValueOnce(new Error('Offline'));
+  await act(() => result.current.fetchConversations(user.id));
+  expect(result.current.conversationList.map(({ id }) => id)).toEqual(['recent', 'older']);
+  expect(result.current.conversationListStatus).toBe('error');
+});
+
 it('keeps each draft linked to its conversation across switches', () => {
   const { result } = renderChat();
   const direct = { id: 'direct', isGroup: false } satisfies Conversation;

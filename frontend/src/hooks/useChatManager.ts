@@ -69,6 +69,7 @@ export function useChatManager({
   const [usersList, setUsersList] = useState<User[]>([]);
   const [groupsList, setGroupsList] = useState<Conversation[]>([]);
   const [conversationList, setConversationList] = useState<Conversation[]>([]);
+  const [conversationListStatus, setConversationListStatus] = useState<'loading' | 'ready' | 'error'>('loading');
   const [selectedUser, setSelectedUser] = useState<User | null>(null);
   const [activeConversation, setActiveConversation] = useState<Conversation | null>(null);
   const [messageList, setMessages] = useState<Message[]>([]);
@@ -253,6 +254,7 @@ export function useChatManager({
     setUsersList([]);
     setGroupsList([]);
     setConversationList([]);
+    setConversationListStatus('loading');
     setSelectedUser(null);
     setActiveConversation(null);
     setMessages([]);
@@ -508,6 +510,7 @@ export function useChatManager({
     const sessionGeneration = sessionGenerationRef.current;
     const historyDeletionVersion = historyDeletionVersionRef.current;
     const requestId = ++conversationListRequestRef.current;
+    if (conversationListRef.current.length === 0) setConversationListStatus('loading');
     const isCurrent = () => sessionGeneration === sessionGenerationRef.current &&
       historyDeletionVersion === historyDeletionVersionRef.current &&
       requestId >= appliedConversationListRequestRef.current;
@@ -516,9 +519,19 @@ export function useChatManager({
       return clearedAt ? withClearedHistory(conversation, clearedAt) : conversation;
     };
     try {
-      const res = await api.get('/conversations');
-      if (!isCurrent()) return;
-      const rawItems = mergeLiveUsersIntoConversations(unwrapItems<Conversation>(res.data));
+      const byId = new Map<string, Conversation>();
+      let cursor: string | null | undefined;
+      do {
+        const { data } = await api.get<PaginatedResponse<Conversation> | Conversation[]>('/conversations', {
+          params: { cursor, limit: 100 }
+        });
+        if (!isCurrent()) return;
+        for (const conversation of unwrapItems(data)) {
+          if (!byId.has(conversation.id)) byId.set(conversation.id, conversation);
+        }
+        cursor = Array.isArray(data) ? null : data.nextCursor;
+      } while (cursor);
+      const rawItems = mergeLiveUsersIntoConversations([...byId.values()]);
       for (const conversation of rawItems) {
         if (userId && conversation.historyClearedAt) {
           void applyPersonalHistoryClear(userId, conversation.id, conversation.historyClearedAt).catch(() => undefined);
@@ -554,6 +567,7 @@ export function useChatManager({
       const conversations = merged.filter((conversation) => !forgottenConversationsRef.current.has(conversation.id)).map(applyKnownCutoff);
       conversationListRef.current = conversations;
       setConversationList(conversations);
+      setConversationListStatus('ready');
       const historySyncs = userId ? conversations.filter(isReadOnlyGroup).map(async (group) => {
         await historyCleanupRef.current.get(group.id)?.catch(() => undefined);
         if (!isCurrent()) return;
@@ -568,7 +582,7 @@ export function useChatManager({
       }) : [];
       void Promise.allSettled(historySyncs);
     } catch {
-      console.error('Sohbet listesi alınamadı');
+      if (isCurrent() && requestId === conversationListRequestRef.current) setConversationListStatus('error');
     }
   };
 
@@ -684,6 +698,16 @@ export function useChatManager({
     }
     if (conversation.isGroup) void startGroupChat(conversation, messageId);
     else if (conversation.otherUser) void startChat(conversation.otherUser, messageId);
+  };
+
+  const closeChat = () => {
+    chatSelectionRef.current += 1;
+    activeConversationRef.current = null;
+    setActiveConversation(null);
+    setSelectedUser(null);
+    setMessages([]);
+    setFirstUnreadMessageId(null);
+    setMessageFocus(null);
   };
 
   const retryPendingHistory = async (conversationId: string) => {
@@ -1089,6 +1113,7 @@ export function useChatManager({
     usersList,
     groupsList,
     conversationList,
+    conversationListStatus,
     firstUnreadMessageId,
     selectedUser,
     activeConversation,
@@ -1123,6 +1148,7 @@ export function useChatManager({
     forgetHistoryMessage,
     markGroupLeft,
     startChat,
+    closeChat,
     startGroupChat
   };
 }

@@ -9,6 +9,7 @@
  * işlemlerini yürüten temel iş mantığı servisidir.
  */
 
+import { Prisma } from '@prisma/client';
 import prisma from '../db';
 import { AppError } from '../errors/AppError';
 import { createSignedFileUrl } from './fileStorage';
@@ -27,58 +28,79 @@ const withConversationAvatarUrl = async <T extends { avatarFileKey?: string | nu
 });
 
 /**
- * Görünür mesaj filtresi (Süresi dolmuş kaybolan mesajlar hariç tutulur).
- */
-const visibleMessageWhere = () => ({
-  OR: [
-    { expiresAt: null },
-    { expiresAt: { gt: new Date() } }
-  ]
-});
-
-/**
  * KULLANICININ SOHBET LİSTESİNİ ÇEKME
  * Kullanıcının üye olduğu birebir ve grup sohbetlerini son mesajları, engelleme durumları,
  * okunmamış sayıları ve kişisel tercihleriyle (pin, archive, mute) birlikte döndürür.
  */
 export const listConversations = async (userId: string, cursor?: string, limit: number = 20) => {
   const takeLimit = Math.min(Math.max(limit || 20, 1), 100);
-  const memberships = await prisma.participant.findMany({
-    where: { userId },
-    take: takeLimit + 1,
-    skip: cursor ? 1 : 0,
-    ...(cursor ? { cursor: { id: String(cursor) } } : {}),
-    orderBy: { joinedAt: 'desc' },
-    include: {
-      conversation: {
-        include: {
-          participants: {
-            include: {
-              user: {
-                select: { id: true, username: true, avatarFileKey: true, lastSeenAt: true }
-              }
-            }
-          },
-          messages: {
-            where: { deletions: { none: { userId } }, ...visibleMessageWhere() },
-            orderBy: { createdAt: 'desc' },
-            take: 1,
-            include: {
-              sender: { select: { username: true } },
-              reads: { select: { userId: true } },
-              stars: { select: { userId: true } },
-              deletions: { select: { userId: true } },
-              accountHistory: selectAccountHistory(userId)
-            }
+  const { page, memberships, messages } = await prisma.$transaction(async (tx) => {
+    // Sıralamada yalnızca kullanıcının okuyabileceği son mesajı kullan.
+    const page = await tx.$queryRaw<Array<{ id: string; messageId: string | null }>>`
+      WITH visible_activity AS (
+        SELECT p.id, p."isPinned", latest.id AS "messageId",
+               COALESCE(latest."createdAt", c."createdAt") AS activity
+        FROM "Participant" p
+        JOIN "Conversation" c ON c.id = p."conversationId"
+        LEFT JOIN LATERAL (
+          SELECT m.id, m."createdAt"
+          FROM "Message" m
+          WHERE m."conversationId" = p."conversationId"
+            AND (p."isActive" OR p."leftAt" IS NOT NULL)
+            AND (m."expiresAt" IS NULL OR m."expiresAt" > ${new Date()})
+            AND (p."historyClearedAt" IS NULL OR m."createdAt" > p."historyClearedAt")
+            AND NOT EXISTS (
+              SELECT 1 FROM "MessageDeletion" d WHERE d."messageId" = m.id AND d."userId" = p."userId"
+            )
+            AND (
+              (m."createdAt" >= p."joinedAt" AND (p."leftAt" IS NULL OR m."createdAt" <= p."leftAt"))
+              OR EXISTS (
+                SELECT 1 FROM "ParticipantHistoryPeriod" h
+                WHERE h."participantId" = p.id AND m."createdAt" BETWEEN h."joinedAt" AND h."leftAt"
+              )
+            )
+          ORDER BY m."createdAt" DESC, m.id DESC
+          LIMIT 1
+        ) latest ON true
+        WHERE p."userId" = ${userId}
+      )
+      SELECT id, "messageId"
+      FROM visible_activity
+      ${cursor ? Prisma.sql`
+        WHERE ("isPinned", activity, id) < (
+          SELECT "isPinned", activity, id FROM visible_activity WHERE id = ${cursor}
+        )
+      ` : Prisma.empty}
+      ORDER BY "isPinned" DESC, activity DESC, id DESC
+      LIMIT ${takeLimit + 1}
+    `;
+    const displayed = page.slice(0, takeLimit);
+    const memberships = await tx.participant.findMany({
+      where: { id: { in: displayed.map(({ id }) => id) } },
+      include: {
+        conversation: {
+          include: {
+            participants: { include: { user: { select: { id: true, username: true, avatarFileKey: true, lastSeenAt: true } } } }
           }
         }
       }
-    }
-  });
+    });
+    const messages = await tx.message.findMany({
+      where: { id: { in: displayed.flatMap(({ messageId }) => messageId ? [messageId] : []) } },
+      include: {
+        sender: { select: { username: true } },
+        reads: { select: { userId: true } },
+        stars: { select: { userId: true } },
+        deletions: { select: { userId: true } },
+        accountHistory: selectAccountHistory(userId)
+      }
+    });
+    return { page, memberships, messages };
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
 
-  const hasNext = memberships.length > takeLimit;
-  const pageMemberships = hasNext ? memberships.slice(0, takeLimit) : memberships;
-  const nextCursor = hasNext ? pageMemberships[pageMemberships.length - 1].id : null;
+  const membershipById = new Map(memberships.map((membership) => [membership.id, membership]));
+  const messageById = new Map(messages.map((message) => [message.id, message]));
+  const nextCursor = page.length > takeLimit ? page[takeLimit - 1].id : null;
 
   // Kullanıcının engellediği ve kullanıcayı engelleyen kişilerin listesi
   const myBlocked = await prisma.blockedUser.findMany({
@@ -93,12 +115,13 @@ export const listConversations = async (userId: string, cursor?: string, limit: 
   });
   const blockedMeSet = new Set(blockedMe.map((r) => r.userId));
 
-  const conversations = await Promise.all(
-    pageMemberships.map(async (membership: any) => {
+  const items = await Promise.all(
+    page.slice(0, takeLimit).map(async ({ id, messageId }) => {
+      const membership = membershipById.get(id)!;
       const { conversation } = membership;
       const otherParticipant = conversation.isGroup
         ? null
-        : conversation.participants.find((p: any) => p.userId !== userId);
+        : conversation.participants.find((p) => p.userId !== userId);
 
       const otherUser = otherParticipant?.user
         ? {
@@ -111,36 +134,7 @@ export const listConversations = async (userId: string, cursor?: string, limit: 
         }
         : null;
 
-      let lastMessageRaw: any = conversation.messages[0];
-      const lastMessageCreatedAt = lastMessageRaw ? new Date(lastMessageRaw.createdAt) : null;
-      const isOutsideMembershipWindow = Boolean(
-        lastMessageCreatedAt && (
-          lastMessageCreatedAt < membership.joinedAt ||
-          (membership.leftAt && lastMessageCreatedAt > membership.leftAt)
-        )
-      );
-      if (isOutsideMembershipWindow) {
-        lastMessageRaw = await prisma.message.findFirst({
-          where: {
-            conversationId: conversation.id,
-            deletions: { none: { userId } },
-            ...visibleMessageWhere(),
-            createdAt: {
-              gte: membership.joinedAt,
-              ...(membership.leftAt ? { lte: membership.leftAt } : {})
-            }
-          },
-          orderBy: { createdAt: 'desc' },
-          include: {
-            sender: { select: { username: true } },
-            reads: { select: { userId: true } },
-            stars: { select: { userId: true } },
-            deletions: { select: { userId: true } },
-            accountHistory: selectAccountHistory(userId)
-          }
-        });
-      }
-
+      const lastMessageRaw = messageId ? messageById.get(messageId) : undefined;
       const lastMessage = lastMessageRaw
         ? await serializeMessage(lastMessageRaw, [], userId)
         : null;
@@ -168,14 +162,6 @@ export const listConversations = async (userId: string, cursor?: string, limit: 
       };
     })
   );
-
-  // Başa sabitlenenler üstte, ardından son mesaj tarihine göre sıralanır
-  const items = conversations.sort((a, b) => {
-    if (a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1;
-    const aTime = new Date(a.lastMessage?.createdAt || a.createdAt).getTime();
-    const bTime = new Date(b.lastMessage?.createdAt || b.createdAt).getTime();
-    return bTime - aTime;
-  });
 
   return { items, nextCursor };
 };

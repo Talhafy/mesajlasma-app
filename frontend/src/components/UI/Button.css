@@ -30,12 +30,12 @@
 /* --- VARYASYONLAR --- */
 
 .custom-btn.primary {
-  background-color: #f97316;
+  background-color: var(--action-bg, #c2410c);
   color: white;
   box-shadow: 0 2px 4px rgba(249, 115, 22, 0.2);
 }
 .custom-btn.primary:hover:not(:disabled) {
-  background-color: #ea580c;
+  background-color: var(--action-hover, #9a3412);
   box-shadow: 0 4px 8px rgba(249, 115, 22, 0.3);
 }
 

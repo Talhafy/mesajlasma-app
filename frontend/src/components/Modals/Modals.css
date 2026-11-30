@@ -49,8 +49,8 @@
 .danger-action-btn:hover { background: #ffebee; }
 
 /* Grup Adı Kaydet Butonu (Modern Primary) */
-.modern-primary-btn { padding: 10px 20px; background: #f97316; color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: 600; transition: all 0.2s ease; box-shadow: 0 2px 4px rgba(249, 115, 22, 0.2); }
-.modern-primary-btn:hover { background: #ea580c; transform: translateY(-1px); box-shadow: 0 4px 8px rgba(249, 115, 22, 0.3); }
+.modern-primary-btn { padding: 10px 20px; background: var(--action-bg); color: white; border: none; border-radius: 8px; cursor: pointer; font-weight: 600; transition: all 0.2s ease; box-shadow: 0 2px 4px rgba(249, 115, 22, 0.2); }
+.modern-primary-btn:hover { background: var(--action-hover); transform: translateY(-1px); box-shadow: 0 4px 8px rgba(249, 115, 22, 0.3); }
 
 /* TOGGLE SWITCH (Mavi Tik Kapat/Aç Butonu) */
 .switch { position: relative; display: inline-block; width: 44px; height: 24px; }
@@ -85,7 +85,6 @@ body.dark-theme .danger-action-btn { color: #f15c6d; }
 body.dark-theme .danger-action-btn:hover { background: rgba(241, 92, 109, 0.1); }
 
 body.dark-theme .modern-primary-btn { color: #ffffff; }
-body.dark-theme .modern-primary-btn:hover { background: #ea580c; }
 
 body.dark-theme .settings-section { border-color: #2a3942 !important; }
 body.dark-theme .slider { background-color: #3b4a54; }
@@ -685,41 +684,6 @@ body.dark-theme .group-member-select-item:hover {
 }
 
 .confirm-btn-cancel:active {
-  transform: scale(0.97);
-}
-
-.confirm-btn-action {
-  border: none;
-  border-radius: 10px;
-  padding: 10px 20px;
-  font-size: 14px;
-  font-weight: 600;
-  cursor: pointer;
-  transition: all 0.2s ease;
-  color: white;
-}
-
-.confirm-btn-action.primary {
-  background: #f97316;
-  box-shadow: 0 2px 4px rgba(249, 115, 22, 0.2);
-}
-
-.confirm-btn-action.primary:hover {
-  background: #ea580c;
-  box-shadow: 0 4px 8px rgba(249, 115, 22, 0.35);
-}
-
-.confirm-btn-action.danger {
-  background: #ef4444;
-  box-shadow: 0 2px 4px rgba(239, 68, 68, 0.2);
-}
-
-.confirm-btn-action.danger:hover {
-  background: #dc2626;
-  box-shadow: 0 4px 8px rgba(239, 68, 68, 0.35);
-}
-
-.confirm-btn-action:active {
   transform: scale(0.97);
 }
 

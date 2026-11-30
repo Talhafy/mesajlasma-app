@@ -1,10 +1,11 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import type { User } from '../../types/chat';
 import './Modals.css';
 import ImageCropperModal from './ImageCropperModal';
 import AvatarViewerModal from './AvatarViewerModal';
 import SecurityVaultModal from './SecurityVaultModal';
 import { api } from '../../api/httpClient';
+import { useDialogFocus } from '../../hooks/useDialogFocus';
 
 /**
  * SettingsModal bileşenine iletilen prop'ların tip tanımlamaları.
@@ -56,6 +57,8 @@ interface SettingsModalProps {
  * hesap güvenlik ayarlarının (şifre değiştirme, hesap silme) ve engellenen kullanıcılar listesinin yönetildiği ana ayarlar modalı.
  */
 export default function SettingsModal(props: SettingsModalProps) {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useDialogFocus(dialogRef, true, () => props.setIsSettingsOpen(false));
   // --- LOCAL STATE (YEREL DURUMLAR) ---
   /** Aktif sekme: Profil, Hesap, Şifreli kasa veya Engellenenler. */
   const [activeTab, setActiveTab] = useState<'profile' | 'account' | 'security' | 'blocked'>(
@@ -131,7 +134,7 @@ export default function SettingsModal(props: SettingsModalProps) {
     <div className="settings-overlay" onClick={() => props.setIsSettingsOpen(false)}>
 
       {/* Modal Ana Düzen Kapsayıcısı */}
-      <div className="settings-layout-container" onClick={(e) => e.stopPropagation()}>
+      <div ref={dialogRef} className="settings-layout-container" role="dialog" aria-modal="true" aria-label="Ayarlar" tabIndex={-1} onClick={(e) => e.stopPropagation()}>
 
         {/* --- SOL TARAFTAKİ SEKME NAVİGASYON MENÜSÜ --- */}
         <div className="settings-sidebar">
@@ -184,7 +187,7 @@ export default function SettingsModal(props: SettingsModalProps) {
         <div className="settings-content">
 
           {/* Modal Kapatma Çarpı İkonu */}
-          <button onClick={() => props.setIsSettingsOpen(false)} className="settings-close-icon">✖</button>
+          <button type="button" data-dialog-focus onClick={() => props.setIsSettingsOpen(false)} className="settings-close-icon" aria-label="Ayarları kapat">✖</button>
 
           {/* ================= PROFİL SEKMESİ İÇERİĞİ ================= */}
           {activeTab === 'profile' && (
