@@ -25,7 +25,7 @@ import type { User, Conversation, Message } from '../../types/chat';
 import { isReadOnlyGroup } from '../../types/chat';
 import './ChatArea.css';
 import { useFileAttachment } from '../../hooks/useFileAttachment';
-import { useVoiceRecorder } from '../../hooks/useVoiceRecorder';
+import type { useVoiceRecorder } from '../../hooks/useVoiceRecorder';
 import { useMessageInput } from '../../hooks/useMessageInput';
 import { useMessageOutbox } from '../../hooks/useMessageOutbox';
 import {
@@ -52,7 +52,7 @@ import {
 // SUBCOMPONENTS
 import EmptyChatState from './components/EmptyChatState';
 import ChatHeader from './components/ChatHeader';
-import ConversationInfoSidebar from './components/ConversationInfoSidebar';
+import ConversationInfoSidebar, { type ContentLoadStatus } from './components/ConversationInfoSidebar';
 import MessageBubble from './components/MessageBubble';
 import ChatInput from './components/ChatInput';
 
@@ -84,6 +84,7 @@ interface ChatAreaProps {
   typingUsername: string | null;
   recordingUsername: string | null;
   onTyping: (isTyping: boolean) => void;
+  voiceRecorder: ReturnType<typeof useVoiceRecorder>;
   onVoiceRecording: (isRecording: boolean) => void;
   onToggleConversationPin: (conversationId: string) => void;
   onToggleConversationArchive: (conversationId: string) => void;
@@ -96,6 +97,8 @@ interface ChatAreaProps {
 }
 
 type ConversationInfoTab = 'media' | 'documents' | 'links' | 'starred';
+type ConversationLink = { messageId: string; url: string; createdAt?: string; expiresAt?: string | null };
+type MediaPanelData = { mediaMessages: Message[]; linkItems: ConversationLink[] };
 
 const formatSeconds = (totalSeconds: number) => {
   const mins = Math.floor(totalSeconds / 60);
@@ -107,7 +110,7 @@ export default function ChatArea({
   currentUser, activeConversation, selectedUser, messages, newMessage: newMessageProp,
   setMessages, setNewMessage: setNewMessageProp, onMessageDelivered, firstUnreadMessageId, messagesEndRef, openGroupSettings, closeChat, isDarkMode,
   onDeleteConversationHistory, onDeleteMessageForMe, onClearPersonalHistory, messageFocus, onFocusMessage, hasNewer,
-  usersList, groupMembers, loadMoreMessages, hasMore, isLoadingMore, typingUsername, recordingUsername, onTyping, onVoiceRecording,
+  usersList, groupMembers, loadMoreMessages, hasMore, isLoadingMore, typingUsername, recordingUsername, onTyping, voiceRecorder, onVoiceRecording,
   onToggleConversationPin, onToggleConversationArchive, onToggleConversationMute, onSetDisappearingMode,
   onStartCall, socketConnectionStatus, onStartDirectChat, onStartCallWithUser
 }: ChatAreaProps) {
@@ -124,7 +127,9 @@ export default function ChatArea({
   } | null>(null);
   const [isConversationInfoOpen, setIsConversationInfoOpen] = useState(false);
   const [conversationInfoTab, setConversationInfoTab] = useState<ConversationInfoTab>('media');
-  const [mediaPanelData, setMediaPanelData] = useState<{ mediaMessages: Message[]; linkItems: Array<{ messageId: string; url: string; createdAt?: string; expiresAt?: string | null }> }>({ mediaMessages: [], linkItems: [] });
+  const [mediaPanelData, setMediaPanelData] = useState<MediaPanelData>({ mediaMessages: [], linkItems: [] });
+  const [mediaStatus, setMediaStatus] = useState<ContentLoadStatus>('loading');
+  const [starredStatus, setStarredStatus] = useState<ContentLoadStatus>('loading');
   const [conversationStarredMessages, setConversationStarredMessages] = useState<Message[]>([]);
   const sidebarRequest = useRef(0);
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
@@ -157,13 +162,14 @@ export default function ChatArea({
   // CUSTOM HOOKS
   const {
     isRecordingAudio,
+    isRecordingStarting,
     isRecordingPaused,
     recordingDuration,
     startRecording,
     pauseResumeRecording,
     cancelRecording,
     sendRecording
-  } = useVoiceRecorder();
+  } = voiceRecorder;
 
   const {
     newMessage,
@@ -287,22 +293,25 @@ export default function ChatArea({
     const convId = activeConversation.id;
     const cutoff = activeConversation.historyClearedAt;
     const request = ++sidebarRequest.current;
+    setMediaStatus('loading');
+    setStarredStatus('loading');
 
-    Promise.all([
-      api.get(`/conversations/${convId}/media`).catch(() => ({ data: { mediaMessages: [], linkItems: [] } })),
-      getLocalConversationMedia(currentUser.id, convId).catch(() => ({ mediaMessages: [], linkItems: [] }))
-    ])
-      .then(async ([serverRes, localData]) => {
-        const serverMedia = await decryptMessageList(
-          currentUser.id,
-          (serverRes.data?.mediaMessages || []) as Message[]
-        );
-        const serverLinks: typeof mediaPanelData.linkItems =
-          serverRes.data?.linkItems || [];
+    const serverContent = api.get<MediaPanelData>(`/conversations/${convId}/media`)
+      .then(async ({ data }) => ({
+        mediaMessages: await decryptMessageList(currentUser.id, data.mediaMessages ?? []),
+        linkItems: data.linkItems ?? []
+      }));
+
+    void Promise.allSettled([serverContent, getLocalConversationMedia(currentUser.id, convId)])
+      .then(([server, local]) => {
+        if (request !== sidebarRequest.current) return;
+        const serverMedia = server.status === 'fulfilled' ? server.value.mediaMessages : [];
+        const serverLinks = server.status === 'fulfilled' ? server.value.linkItems : [];
+        const localLinks = local.status === 'fulfilled' ? local.value.linkItems : [];
 
         const seenLinkKeys = new Set(serverLinks.map((l) => `${l.messageId}:${l.url}`));
         const mergedLinks = [...serverLinks];
-        for (const item of localData.linkItems) {
+        for (const item of localLinks) {
           const key = `${item.messageId}:${item.url}`;
           if (!seenLinkKeys.has(key)) {
             seenLinkKeys.add(key);
@@ -310,14 +319,12 @@ export default function ChatArea({
           }
         }
 
-        if (request === sidebarRequest.current) setMediaPanelData({
+        setMediaPanelData({
           mediaMessages: serverMedia.filter((message) => !isPendingMessageDecryption(message) &&
             (!cutoff || (message.createdAt && message.createdAt > cutoff))),
           linkItems: mergedLinks.filter((link) => !cutoff || (link.createdAt && link.createdAt > cutoff))
         });
-      })
-      .catch(() => {
-        if (request === sidebarRequest.current) setMediaPanelData({ mediaMessages: [], linkItems: [] });
+        setMediaStatus(server.status === 'fulfilled' ? 'ready' : 'error');
       });
 
 
@@ -325,12 +332,16 @@ export default function ChatArea({
       .then(async (response) => {
         const starredInConversation = (response.data as Message[]).filter((message) => message.conversationId === convId);
         const decryptedStarred = await decryptMessageList(currentUser.id, starredInConversation);
-        if (request === sidebarRequest.current) setConversationStarredMessages(decryptedStarred.filter((message) =>
+        if (request !== sidebarRequest.current) return;
+        setConversationStarredMessages(decryptedStarred.filter((message) =>
           !isPendingMessageDecryption(message) && (!cutoff || (message.createdAt && message.createdAt > cutoff))
         ));
+        setStarredStatus('ready');
       })
       .catch(() => {
-        if (request === sidebarRequest.current) setConversationStarredMessages([]);
+        if (request !== sidebarRequest.current) return;
+        setConversationStarredMessages([]);
+        setStarredStatus('error');
       });
   }, [activeConversation?.id, activeConversation?.historyClearedAt, isConversationInfoOpen, isReadOnlyHistory, currentUser.id]);
 
@@ -591,6 +602,10 @@ export default function ChatArea({
   };
 
   const openConversationInfoPanel = (tab: ConversationInfoTab = 'media') => {
+    if (!isConversationInfoOpen) {
+      setMediaStatus('loading');
+      setStarredStatus('loading');
+    }
     setConversationInfoTab(tab);
     setIsConversationInfoOpen(true);
     setIsChatMenuOpen(false);
@@ -626,22 +641,6 @@ export default function ChatArea({
       fileType: 'audio'
     });
     if (!hasNewer) requestAnimationFrame(() => messagesEndRef.current?.scrollIntoView({ block: 'end' }));
-  };
-
-  const toggleVoiceRecordingWrapper = () => {
-    if (isRecordingAudio) {
-      sendRecording(onVoiceRecording);
-      return;
-    }
-    void startRecording(onVoiceRecording, uploadVoiceMessage);
-  };
-
-  const handleCancelVoiceRecording = () => {
-    cancelRecording(onVoiceRecording);
-  };
-
-  const handleSendVoiceRecording = () => {
-    sendRecording(onVoiceRecording);
   };
 
   const handleEditMessage = async (message: Message) => {
@@ -1129,11 +1128,12 @@ export default function ChatArea({
           filePreview={filePreview}
           cancelFile={cancelFile}
           isRecordingAudio={isRecordingAudio}
+          isRecordingStarting={isRecordingStarting}
           isRecordingPaused={isRecordingPaused}
           recordingDuration={recordingDuration}
-          handleCancelVoiceRecording={handleCancelVoiceRecording}
+          handleCancelVoiceRecording={cancelRecording}
           togglePauseResumeRecording={pauseResumeRecording}
-          handleSendVoiceRecording={handleSendVoiceRecording}
+          handleSendVoiceRecording={sendRecording}
           showEmojiPicker={showEmojiPicker}
           setShowEmojiPicker={setShowEmojiPicker}
           showAttachmentMenu={showAttachmentMenu}
@@ -1151,7 +1151,7 @@ export default function ChatArea({
           borderColor={borderColor}
           textColor={textColor}
           iconColor={iconColor}
-          toggleVoiceRecording={toggleVoiceRecordingWrapper}
+          toggleVoiceRecording={() => void startRecording(onVoiceRecording, uploadVoiceMessage)}
           editingMessage={editingMessage}
           setEditingMessage={setEditingMessage}
           handleSaveMessageEdit={handleSaveMessageEdit}
@@ -1178,6 +1178,7 @@ export default function ChatArea({
       </div>
 
       <ConversationInfoSidebar
+        userId={currentUser.id}
         isConversationInfoOpen={isConversationInfoOpen}
         setIsConversationInfoOpen={setIsConversationInfoOpen}
         activeConversation={activeConversation}
@@ -1188,6 +1189,9 @@ export default function ChatArea({
         isBlockedLocally={isBlockedLocally}
         mediaMessages={mediaMessages}
         linkItems={linkItems}
+        mediaStatus={mediaStatus}
+        starredStatus={starredStatus}
+        onRetry={fetchSidebarData}
         conversationStarredMessages={conversationStarredMessages.filter((msg) => stillVisible(msg, now))}
         conversationInfoTab={conversationInfoTab}
         setConversationInfoTab={setConversationInfoTab}

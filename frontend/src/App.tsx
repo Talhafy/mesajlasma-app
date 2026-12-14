@@ -43,6 +43,7 @@ import { useConfirm } from './context/useConfirm';
 import { useSocketSession } from './hooks/useSocketSession';
 import { useCallManager, type CallHistoryItem } from './hooks/useCallManager';
 import { useChatManager } from './hooks/useChatManager';
+import { useVoiceRecorder } from './hooks/useVoiceRecorder';
 import { base64ToBytes, forgetRememberedVaultSession, getStoredDeviceIdentity, isVaultUnlocked, lockVault, openDeviceVault, type StoredDeviceIdentity } from './crypto/vault';
 import { accountVaultMode, approveDeviceWithAccountVault, prepareAccountHistoryPasswordChange, recoverAccountVault, setupAccountVault,
   rememberAccountVault, resumeAccountVault, syncAccountHistoryBeforeLogout, unlockAccountVault } from './crypto/accountHistory';
@@ -126,9 +127,11 @@ export default function App() {
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const lastSentTypingRef = useRef<{ conversationId: string; isTyping: boolean } | null>(null);
   const lastSentRecordingRef = useRef<{ conversationId: string; isRecording: boolean } | null>(null);
+  const recordingPromptRef = useRef(false);
   const prevMessagesLengthRef = useRef(0);
   const resetChatSessionRef = useRef<() => void>(() => undefined);
   const resetCallSessionRef = useRef<() => void>(() => undefined);
+  const resetVoiceSessionRef = useRef<() => void>(() => undefined);
   const sessionAttemptRef = useRef(0);
   const sessionUserIdRef = useRef<string | null>(null);
   const accountHistoryAbortRef = useRef<AbortController | null>(null);
@@ -136,6 +139,7 @@ export default function App() {
 
   /** Oturum sonlandırıldığında hafızayı temizleyen fonksiyon */
   const resetClientSession = () => {
+    resetVoiceSessionRef.current();
     sessionAttemptRef.current++;
     accountHistoryAbortRef.current?.abort();
     if (sessionUserIdRef.current) {
@@ -233,6 +237,40 @@ export default function App() {
     onlineUserIds,
     onlineUserIdsRef
   });
+
+  const voiceConversationId = currentView === 'chat' && activeConversation && !isReadOnlyGroup(activeConversation) &&
+    (!selectedUser || selectedUser.id === activeConversation.otherUser?.id) ? activeConversation.id : undefined;
+  const voiceRecorder = useVoiceRecorder(voiceConversationId);
+  resetVoiceSessionRef.current = voiceRecorder.cancelRecording;
+
+  const navigateChat = async (navigate: () => void | Promise<void>, targetConversationId?: string) => {
+    if (recordingPromptRef.current) return;
+    const recordingId = voiceRecorder.getRecordingConversationId();
+    if (recordingId && recordingId !== targetConversationId) {
+      const attempt = sessionAttemptRef.current;
+      recordingPromptRef.current = true;
+      try {
+        const discard = await confirm({
+          title: 'Ses kaydı açık',
+          message: 'Bu sohbette bir ses kaydı hazırlıyorsun. Sohbetten ayrılmak için kaydı iptal et.',
+          confirmText: 'Kaydı iptal et',
+          cancelText: 'Kayda dön',
+          isDanger: true
+        });
+        if (!discard || attempt !== sessionAttemptRef.current) return;
+        voiceRecorder.cancelRecording();
+      } finally {
+        recordingPromptRef.current = false;
+      }
+    }
+    await navigate();
+  };
+
+  const openDirectChat = (user: User, messageId?: string) => navigateChat(
+    () => startChat(user, messageId), activeConversation?.otherUser?.id === user.id ? activeConversation.id : undefined
+  );
+  const openGroupChat = (group: Conversation, messageId?: string) => navigateChat(() => startGroupChat(group, messageId), group.id);
+  const closeActiveChat = () => void navigateChat(closeChat);
 
   const paginationConversationRef = useRef(activeConversation);
   paginationConversationRef.current = activeConversation;
@@ -555,25 +593,23 @@ export default function App() {
 
   const handleCreateGroup = async () => {
     if (!newGroupName.trim() || selectedMembers.length === 0) return;
-    try {
-      const res = await api.post('/conversations/group', {
-        name: newGroupName.trim(),
-        participantIds: selectedMembers
-      });
-      setGroupsList((prev) => (
-        prev.some((group) => group.id === res.data.id) ? prev : [res.data, ...prev]
-      ));
-      setConversationList((prev) => (
-        prev.some((conversation) => conversation.id === res.data.id) ? prev : [res.data, ...prev]
-      ));
-      setIsGroupModalOpen(false);
-      setNewGroupName('');
-      setSelectedMembers([]);
-      startGroupChat(res.data);
-      void fetchConversations();
-    } catch {
-      alert('Grup oluşturulamadı.');
-    }
+    const attempt = sessionAttemptRef.current;
+    const res = await api.post('/conversations/group', {
+      name: newGroupName.trim(),
+      participantIds: selectedMembers
+    });
+    if (attempt !== sessionAttemptRef.current) return;
+    setGroupsList((prev) => (
+      prev.some((group) => group.id === res.data.id) ? prev : [res.data, ...prev]
+    ));
+    setConversationList((prev) => (
+      prev.some((conversation) => conversation.id === res.data.id) ? prev : [res.data, ...prev]
+    ));
+    setIsGroupModalOpen(false);
+    setNewGroupName('');
+    setSelectedMembers([]);
+    void openGroupChat(res.data);
+    void fetchConversations();
   };
 
   const handleAddMembersToGroup = async (userIdsToAdd: string[]) => {
@@ -883,8 +919,8 @@ export default function App() {
           activeConversation={activeConversation}
           selectedUser={selectedUser}
           unreadCounts={unreadCounts}
-          startGroupChat={startGroupChat}
-          startChat={startChat}
+          startGroupChat={openGroupChat}
+          startChat={openDirectChat}
           setIsGroupModalOpen={setIsGroupModalOpen}
           setIsSettingsOpen={setIsSettingsOpen}
           isDarkMode={isDarkMode}
@@ -921,18 +957,19 @@ export default function App() {
             await forgetHistoryMessage(currentUser.id, message.conversationId, message.id);
             void fetchConversations();
           }}
-          closeChat={closeChat}
+          closeChat={closeActiveChat}
           isDarkMode={isDarkMode}
           usersList={usersList}
           groupMembers={groupMembers}
           loadMoreMessages={loadMoreMessages}
           socketConnectionStatus={socketConnectionStatus}
-          onStartDirectChat={startChat}
+          onStartDirectChat={openDirectChat}
           onStartCallWithUser={startCallWithUser}
           hasMore={hasMore}
           isLoadingMore={isLoadingMore}
           typingUsername={activeConversation ? typingByConversation[activeConversation.id] ?? null : null}
           recordingUsername={activeConversation ? recordingByConversation[activeConversation.id] ?? null : null}
+          voiceRecorder={voiceRecorder}
           onVoiceRecording={(isRecording) => {
             if (!activeConversation || isReadOnlyGroup(activeConversation) || !socket) return;
             const current = lastSentRecordingRef.current;
@@ -972,7 +1009,7 @@ export default function App() {
           usersList={usersList}
           handleAddMembersToGroup={handleAddMembersToGroup}
           handleTransferAdmin={handleTransferAdmin}
-          startChat={startChat}
+          startChat={openDirectChat}
           isDarkMode={isDarkMode}
           onStartCallWithUser={startCallWithUser}
         />

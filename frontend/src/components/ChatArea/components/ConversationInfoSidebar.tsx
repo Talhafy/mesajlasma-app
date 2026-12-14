@@ -18,8 +18,14 @@ import type { User, Conversation, Message } from '../../../types/chat';
 import AvatarViewerModal from '../../Modals/AvatarViewerModal';
 import { getMessagePreview, isVideoMessage } from '../chatTimeline';
 import { useDialogFocus } from '../../../hooks/useDialogFocus';
+import ConversationAttachment from './ConversationAttachment';
+import MediaPreview from './MediaPreview';
+import Button from '../../UI/Button';
+
+export type ContentLoadStatus = 'loading' | 'ready' | 'error';
 
 interface ConversationInfoSidebarProps {
+  userId: string;
   isConversationInfoOpen: boolean;
   setIsConversationInfoOpen: (val: boolean) => void;
   activeConversation: Conversation | null;
@@ -30,6 +36,9 @@ interface ConversationInfoSidebarProps {
   isBlockedLocally: boolean;
   mediaMessages: Message[];
   linkItems: Array<{ messageId: string; url: string }>;
+  mediaStatus: ContentLoadStatus;
+  starredStatus: ContentLoadStatus;
+  onRetry: () => void;
   conversationStarredMessages: Message[];
   conversationInfoTab: 'media' | 'documents' | 'links' | 'starred';
   setConversationInfoTab: (tab: 'media' | 'documents' | 'links' | 'starred') => void;
@@ -49,8 +58,8 @@ interface ConversationInfoSidebarProps {
 }
 
 export default function ConversationInfoSidebar({
-  isConversationInfoOpen, setIsConversationInfoOpen, activeConversation, chatPartner, partnerStatus,
-  openGroupSettings, handleBlockToggle: _handleBlockToggle, isBlockedLocally: _isBlockedLocally, mediaMessages, linkItems,
+  userId, isConversationInfoOpen, setIsConversationInfoOpen, activeConversation, chatPartner, partnerStatus,
+  openGroupSettings, handleBlockToggle: _handleBlockToggle, isBlockedLocally: _isBlockedLocally, mediaMessages, linkItems, mediaStatus, starredStatus, onRetry,
   conversationStarredMessages, conversationInfoTab, setConversationInfoTab, scrollToMessage,
   panelBg, inputBg, borderColor, textColor, iconColor, isDarkMode: _isDarkMode, lightboxImageUrl, setLightboxImageUrl,
   avatarProfileUser: _avatarProfileUser, setAvatarProfileUser: _setAvatarProfileUser, onStartDirectChat: _onStartDirectChat, onStartCallWithUser: _onStartCallWithUser
@@ -70,6 +79,10 @@ export default function ConversationInfoSidebar({
     return conversationInfoTab === 'documents' ? !visual : visual;
   });
   const sections = { media: 'Fotoğraf ve video', documents: 'Belgeler', links: 'Bağlantılar', starred: 'Yıldızlılar' } as const;
+  const isStarredTab = conversationInfoTab === 'starred';
+  const status = isStarredTab ? starredStatus : mediaStatus;
+  const hasItems = isStarredTab ? conversationStarredMessages.length > 0
+    : conversationInfoTab === 'links' ? linkItems.length > 0 : listedAttachments.length > 0;
 
   return (
     <>
@@ -173,57 +186,27 @@ export default function ConversationInfoSidebar({
 
           {/* TAB İÇERİKLERİ */}
           <div style={{ flex: 1, overflowY: 'auto', padding: '16px' }}>
+            {status === 'loading' && !hasItems && (
+              <p className="conversation-info-status" role="status">
+                {isStarredTab ? 'Yıldızlı mesajlar yükleniyor…' : 'Paylaşılan içerik yükleniyor…'}
+              </p>
+            )}
+            {status === 'error' && (
+              <div className="conversation-info-status">
+                <p role="alert">{isStarredTab ? 'Yıldızlı mesajlar yüklenemedi.' : 'Paylaşılan içerik yüklenemedi.'}</p>
+                <Button variant="outline" size="small" text="Tekrar dene" onClick={onRetry} />
+              </div>
+            )}
             {/* 1. MEDYA VE DOSYALAR TABI */}
             {(conversationInfoTab === 'media' || conversationInfoTab === 'documents') && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
                 {listedAttachments.length === 0 ? (
-                  <p style={{ textAlign: 'center', color: iconColor, fontSize: '14px', padding: '20px 0' }}>
+                  status === 'ready' && <p className="conversation-info-status">
                     {conversationInfoTab === 'documents' ? 'Henüz dosya paylaşılmadı.' : 'Henüz fotoğraf veya video paylaşılmadı.'}
                   </p>
                 ) : (
                   listedAttachments.map((message) => (
-                    <div
-                      key={message.id}
-                      style={{ display: 'flex', alignItems: 'center', gap: '12px', padding: '10px', borderRadius: '10px', background: inputBg }}
-                    >
-                      <button
-                        type="button"
-                        aria-label={message.encryptedFileMetadata ? 'Dosyanın mesajına git' : message.fileName ? `${message.fileName} dosyasını aç` : 'Medyayı aç'}
-                        onClick={() => {
-                          if (message.encryptedFileMetadata) { scrollToMessage(message.id); return; }
-                          if (!message.fileUrl) return;
-                          if (message.fileType === 'image' || message.fileType?.startsWith('image')) {
-                            setLightboxImageUrl(message.fileUrl, message.expiresAt);
-                          } else {
-                            window.open(message.fileUrl, '_blank', 'noopener,noreferrer');
-                          }
-                        }}
-                        style={{ position: 'relative', width: '50px', height: '50px', padding: 0, borderRadius: '8px', border: 'none', background: '#f97316', color: '#ffffff', cursor: message.fileUrl ? 'pointer' : 'default', overflow: 'hidden', flexShrink: 0 }}
-                      >
-                        {(message.fileType === 'image' || message.fileType?.startsWith('image')) && message.fileUrl && !message.encryptedFileMetadata
-                          ? <img src={message.fileUrl} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }} />
-                          : isVideoMessage(message) && message.fileUrl && !message.encryptedFileMetadata
-                            ? <>
-                              <video src={message.fileUrl} muted playsInline preload="metadata" style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }} />
-                              <span aria-hidden="true" style={{ position: 'absolute', inset: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'rgba(17,24,39,0.24)' }}>
-                                <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor"><path d="M8 5v14l11-7z" /></svg>
-                              </span>
-                            </>
-                            : <svg aria-hidden="true" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" /><path d="M14 2v6h6" /></svg>}
-                      </button>
-                      <div style={{ minWidth: 0, flex: 1 }}>
-                        <div style={{ color: textColor, fontSize: '14px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                          {message.fileName || (message.fileType === 'image' ? 'Görsel' : isVideoMessage(message) ? 'Video' : 'Dosya')}
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => scrollToMessage(message.id)}
-                          style={{ border: 'none', background: 'transparent', color: '#f97316', padding: 0, cursor: 'pointer', fontSize: '13px', marginTop: '4px' }}
-                        >
-                          Mesaja git
-                        </button>
-                      </div>
-                    </div>
+                    <ConversationAttachment key={message.id} message={message} userId={userId} scrollToMessage={scrollToMessage} />
                   ))
                 )}
               </div>
@@ -233,7 +216,7 @@ export default function ConversationInfoSidebar({
             {conversationInfoTab === 'links' && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
                 {linkItems.length === 0 ? (
-                  <p style={{ textAlign: 'center', color: iconColor, fontSize: '13px' }}>Henüz bağlantı paylaşılmadı.</p>
+                  status === 'ready' && <p className="conversation-info-status">Henüz bağlantı paylaşılmadı.</p>
                 ) : (
                   linkItems.map((item, idx) => (
                     <a key={idx} href={item.url} target="_blank" rel="noreferrer" style={{ padding: '8px 12px', background: inputBg, borderRadius: '8px', color: '#3b82f6', textDecoration: 'none', fontSize: '13px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
@@ -248,7 +231,7 @@ export default function ConversationInfoSidebar({
             {conversationInfoTab === 'starred' && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
                 {conversationStarredMessages.length === 0 ? (
-                  <p style={{ textAlign: 'center', color: iconColor, fontSize: '13px' }}>Yıldızlı mesaj bulunmuyor.</p>
+                  status === 'ready' && <p className="conversation-info-status">Yıldızlı mesaj bulunmuyor.</p>
                 ) : (
                   conversationStarredMessages.map((msg) => (
                     <button type="button" key={msg.id} className="conversation-starred-message" onClick={() => scrollToMessage(msg.id)}>
@@ -264,22 +247,7 @@ export default function ConversationInfoSidebar({
       )}
 
       {lightboxImageUrl && (
-        <div className="lightbox-overlay" onClick={() => setLightboxImageUrl(null)}>
-          <button
-            type="button"
-            className="lightbox-close-btn"
-            onClick={() => setLightboxImageUrl(null)}
-            aria-label="Görsel önizlemeyi kapat"
-          >
-            ✕
-          </button>
-          <img
-            src={lightboxImageUrl}
-            alt="Görsel önizleme"
-            className="lightbox-img"
-            onClick={(event) => event.stopPropagation()}
-          />
-        </div>
+        <MediaPreview url={lightboxImageUrl} kind="image" onClose={() => setLightboxImageUrl(null)} />
       )}
 
       {/* AVATAR GÖRÜNTÜLEME MODALI */}

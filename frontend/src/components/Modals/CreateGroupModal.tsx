@@ -1,5 +1,6 @@
-import { useState } from 'react';
+import { useId, useRef, useState, type FormEvent } from 'react';
 import './Modals.css';
+import { useDialogFocus } from '../../hooks/useDialogFocus';
 import type { User } from '../../types/chat';
 import Button from '../UI/Button';
 
@@ -22,7 +23,7 @@ interface CreateGroupModalProps {
   /** Bir kullanıcının gruba eklenme / çıkarılma seçimini tersine çeviren fonksiyon */
   toggleMemberSelection: (userId: string) => void;
   /** Grup oluşturma işlemini API tarafında başlatacak fonksiyon */
-  handleCreateGroup: () => void;
+  handleCreateGroup: () => Promise<void>;
 }
 
 /**
@@ -33,41 +34,54 @@ export default function CreateGroupModal({
   setIsGroupModalOpen, newGroupName, setNewGroupName, usersList,
   selectedMembers, toggleMemberSelection, handleCreateGroup
 }: CreateGroupModalProps) {
-  // Modal içi lokal hata mesajı durumu (Örn: grup adı boş bırakıldığında gösterilir)
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [isCreating, setIsCreating] = useState(false);
+  const submitting = useRef(false);
+  const dialog = useRef<HTMLDivElement>(null);
+  const titleId = useId();
+  const close = () => { if (!submitting.current) setIsGroupModalOpen(false); };
+  useDialogFocus(dialog, true, close);
 
   /**
    * Form gönderilmek istendiğinde çalışan doğrulama fonksiyonu.
    * Grup adının boş olup olmadığını kontrol eder, geçerliyse üst bileşendeki `handleCreateGroup` fonksiyonunu çağırır.
    */
-  const handleSubmit = () => {
+  const handleSubmit = async (event: FormEvent) => {
+    event.preventDefault();
+    if (submitting.current || selectedMembers.length === 0) return;
     if (!newGroupName.trim()) {
-      setErrorMessage("Grup adı boş bırakılamaz. Lütfen bir grup adı girin.");
+      setErrorMessage('Grup adı boş bırakılamaz. Lütfen bir grup adı girin.');
       return;
     }
+    submitting.current = true;
+    setIsCreating(true);
     setErrorMessage(null);
-    handleCreateGroup();
+    try {
+      await handleCreateGroup();
+    } catch {
+      setErrorMessage('Grup oluşturulamadı. Tekrar deneyin.');
+    } finally {
+      submitting.current = false;
+      setIsCreating(false);
+    }
   };
-
-  // Gruba en az 1 üye seçilmemişse "Grubu Kur" butonunu pasif hale getirir
-  const isButtonDisabled = selectedMembers.length === 0;
 
   return (
     // Modal karartılmış arka plan overlay alanı
     <div className="settings-overlay">
       {/* Modal pencere kapsayıcısı */}
-      <div className="settings-modal" style={{width: '350px'}}>
+      <div ref={dialog} className="settings-modal" role="dialog" aria-modal="true" aria-labelledby={titleId} tabIndex={-1} style={{width: '350px'}}>
         {/* Modal Başlık ve Kapat Butonu */}
         <div className="settings-header">
-          <h2>👥 Yeni Grup Oluştur</h2>
-          <Button text="✕" onClick={() => setIsGroupModalOpen(false)} variant="ghost" />
+          <h2 id={titleId}>👥 Yeni Grup Oluştur</h2>
+          <Button text="✕" onClick={close} variant="ghost" aria-label="Grup oluşturmayı kapat" disabled={isCreating} />
         </div>
 
         {/* Modal Gövde İçeriği */}
-        <div className="settings-body">
+        <form className="settings-body" onSubmit={(event) => void handleSubmit(event)}>
           {/* Hata Mesajı Alanı (Varsa gösterilir) */}
           {errorMessage && (
-            <div className="settings-msg error" style={{ marginBottom: '15px' }}>
+            <div className="settings-msg error" role="alert" style={{ marginBottom: '15px' }}>
               ⚠️ {errorMessage}
             </div>
           )}
@@ -75,8 +89,11 @@ export default function CreateGroupModal({
           {/* Grup Adı Giriş Kutusu (Input) */}
           <input 
             type="text" 
+            data-dialog-focus
+            aria-label="Grup adı"
             placeholder="Grup Adı (Örn: Proje Ekibi)" 
             value={newGroupName} 
+            disabled={isCreating}
             onChange={(e) => {
               setNewGroupName(e.target.value);
               // Kullanıcı yazı yazmaya başladığında hata mesajını temizle
@@ -89,7 +106,6 @@ export default function CreateGroupModal({
               marginBottom: '15px', 
               border: '1px solid var(--border-color, #ddd)', 
               borderRadius: '8px', 
-              outline: 'none',
               background: 'transparent',
               color: 'inherit',
               fontSize: '14px'
@@ -122,8 +138,11 @@ export default function CreateGroupModal({
               usersList.map(user => {
                 const isSelected = selectedMembers.includes(user.id);
                 return (
-                  <div 
+                  <button
+                    type="button"
                     key={user.id} 
+                    aria-pressed={isSelected}
+                    disabled={isCreating}
                     onClick={() => toggleMemberSelection(user.id)}
                     style={{
                       display: 'flex', 
@@ -137,7 +156,7 @@ export default function CreateGroupModal({
                     className="group-member-select-item"
                   >
                     {/* Özel Dairesel Seçim İkonu (Checkbox) */}
-                    <div style={{
+                    <span aria-hidden="true" style={{
                       width: '20px',
                       height: '20px',
                       borderRadius: '50%',
@@ -151,10 +170,10 @@ export default function CreateGroupModal({
                       flexShrink: 0
                     }}>
                       {isSelected && <span style={{ color: 'white', fontSize: '11px', fontWeight: 'bold' }}>✓</span>}
-                    </div>
+                    </span>
 
                     {/* Kullanıcı Profil Resmi veya Baş Harf Avatarı */}
-                    <div style={{
+                    <span aria-hidden="true" style={{
                       width: '36px',
                       height: '36px',
                       borderRadius: '50%',
@@ -174,24 +193,26 @@ export default function CreateGroupModal({
                       ) : (
                         user.username?.[0]?.toUpperCase()
                       )}
-                    </div>
+                    </span>
 
                     {/* Kullanıcı Adı */}
                     <span style={{ fontSize: '14px', fontWeight: 500 }}>{user.username}</span>
-                  </div>
+                  </button>
                 );
               })
             )}
           </div>
 
           {/* Grubu Oluşturma Butonu */}
-          <Button
-            text="Grubu Kur"
-            onClick={handleSubmit}
-            fullWidth={true}
-            disabled={isButtonDisabled}
-          />
-        </div>
+          <div aria-live="polite">
+            <Button
+              type="submit"
+              text={isCreating ? 'Grup oluşturuluyor…' : 'Grubu Kur'}
+              fullWidth={true}
+              disabled={isCreating || selectedMembers.length === 0}
+            />
+          </div>
+        </form>
       </div>
     </div>
   );

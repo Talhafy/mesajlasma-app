@@ -579,6 +579,12 @@ body.dark-theme .viewer-image {
   text-shadow: 0 2px 4px rgba(0,0,0,0.5);
 }
 
+button.group-member-select-item {
+  border: 0;
+  color: inherit;
+  text-align: start;
+}
+
 .group-member-select-item:hover {
   background: rgba(0, 0, 0, 0.04);
 }

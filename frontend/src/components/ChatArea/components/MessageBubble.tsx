@@ -18,7 +18,7 @@ import { createPortal } from 'react-dom';
 import type { User, Conversation, Message } from '../../../types/chat';
 import { TimerIcon } from './DisappearingSettings';
 import { getMessagePreview, hasReadReceipt, isDeletedForEveryoneMessage, isVideoMessage } from '../chatTimeline';
-import { decryptAttachmentToBlobUrl, openGroupAttachment } from '../../../crypto/fileCrypto';
+import { useAttachmentUrl } from '../../../hooks/useAttachmentUrl';
 
 interface TimelineRenderItem {
   type: 'message' | 'system' | 'date';
@@ -276,7 +276,7 @@ export default function MessageBubble({
   } | null>(null);
   const [isDropdownPositioned, setIsDropdownPositioned] = useState(false);
   const [activeDropdownMsgId, setActiveDropdownMsgId] = useState<string | null>(null);
-  const [decryptedMediaUrl, setDecryptedMediaUrl] = useState<string | null>(null);
+  const displayFileUrl = useAttachmentUrl(currentUser.id, item.message);
   const dropdownRef = useRef<HTMLDivElement>(null);
   const menuTriggerRef = useRef<HTMLButtonElement>(null);
   const openedWithKeyboard = useRef(false);
@@ -286,33 +286,6 @@ export default function MessageBubble({
       dropdownRef.current?.querySelector('button')?.focus();
     }
   }, [activeDropdownMsgId, isDropdownPositioned]);
-
-  useEffect(() => {
-    const targetMsg = item.message;
-    setDecryptedMediaUrl(null);
-    if (!targetMsg) return;
-    const local = !targetMsg.fileUrl && targetMsg.archivedFileAvailable;
-    if (!local && (!targetMsg.fileUrl || !targetMsg.encryptedFileMetadata)) return;
-    let cancelled = false;
-    let localUrl: string | null = null;
-    const source = local ? openGroupAttachment(currentUser.id, targetMsg) :
-      decryptAttachmentToBlobUrl(targetMsg.fileUrl!, targetMsg.encryptedFileMetadata!, !targetMsg.expiresAt);
-    void source
-      .then((blobUrl) => {
-        if (local || targetMsg.expiresAt) {
-          if (cancelled && blobUrl) URL.revokeObjectURL(blobUrl);
-          else localUrl = blobUrl;
-        }
-        if (!cancelled) setDecryptedMediaUrl(blobUrl);
-      })
-      .catch(() => {
-        if (!cancelled) setDecryptedMediaUrl(null);
-      });
-    return () => {
-      cancelled = true;
-      if (localUrl) URL.revokeObjectURL(localUrl);
-    };
-  }, [currentUser.id, item.message]);
 
   const closeDropdown = () => {
     setActiveDropdownMsgId(null);
@@ -423,7 +396,6 @@ export default function MessageBubble({
   const isAudioAttachment = (msg.fileType === 'audio' || msg.fileType?.startsWith('audio/')) && !isVideoAttachment;
   const isDeletedForEveryone = isDeletedForEveryoneMessage(msg);
   const hasBeenRead = hasReadReceipt(msg, Boolean(activeConversation?.isGroup));
-  const displayFileUrl = decryptedMediaUrl || (msg.encryptedFileMetadata ? undefined : msg.fileUrl);
   const isGeneratedVoiceLabel = isAudioAttachment
     && /^Sesli mesaj(?:\s*\(\d+:\d{2}\))?$/i.test(msg.content.trim());
   const visibleContent = isGeneratedVoiceLabel || isDeletedForEveryone ? '' : msg.content;
